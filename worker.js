@@ -1,0 +1,330 @@
+/* Emuladores Zig — worker de emulação (casca web).
+ *
+ * Roda o core wasm32-freestanding fora da thread principal e publica cada
+ * quadro num SharedArrayBuffer (framebuffer + ring de áudio + cabeçalho),
+ * no mesmo espírito dos rings SPSC do desktop. A thread principal (app.js)
+ * só apresenta (WebGPU compute / Canvas2D) e coleta entrada.
+ *
+ * Layout do SAB — CONTRATO com app.js e audio-worklet.js, não mudar um lado só:
+ *   0        Int32Array cabeçalho[64]:
+ *              [0] frameSeq (incrementa a cada quadro publicado)
+ *              [1] largura do framebuffer   [2] altura
+ *              [3] emuUs (CPU do console)   [4] renderUs (desenho no core)
+ *              [5] audioWriteFrames (total de quadros de áudio já escritos, monotônico)
+ *              [6] controle: bit0 rodando, bit1 pausado
+ *              [7] estado do core: 0 nenhum, 1 demonstração, 2 wasm, 3 erro
+ *              [8] taxa de áudio do core (Hz)  [9] fps alvo x100
+ *   256      Int32Array entrada[64]: [0] botões P1, [1] eixo X x1000, [2] eixo Y x1000,
+ *              [3] botões P2, [4] eixo X P2 x1000, [5] eixo Y P2 x1000
+ *   4096     framebuffer RGBA8888, no máximo MAX_W x MAX_H
+ *   FB_END   ring de áudio: AUDIO_FRAMES quadros estéreo Float32 intercalados (L,R)
+ *
+ * API wasm esperada (detalhe e como adaptar: README-WEB.md):
+ *   memory, emu_alloc(len)->ptr, emu_free(ptr,len) [opcional],
+ *   emu_open(ptr,len,systemId)->status, emu_set_bios(ptr,len,systemId) [opcional],
+ *   emu_run_frame(), emu_framebuffer_ptr/width/height/stride,
+ *   emu_audio_ptr(), emu_audio_frames(), emu_set_input(player,buttons,ax,ay),
+ *   emu_emu_us(), emu_render_us(), emu_audio_rate(), emu_target_fps() [opcionais],
+ *   emu_reset(), emu_close() [opcionais]
+ * Imports que a casca oferece: env.emu_log(ptr,len), env.emu_now_ms()->f64.
+ *
+ * Sem emulator*.wasm ao lado da página, roda o padrão de demonstração
+ * (declarado no overlay) — serve para provar F9/F10/F11/entrada/ms sem core.
+ */
+'use strict';
+
+var MAX_W = 1280, MAX_H = 720;
+var FB_OFFSET = 4096;
+var AUDIO_OFFSET = FB_OFFSET + MAX_W * MAX_H * 4;
+var AUDIO_FRAMES = 32768; // potência de 2: índice do ring = pos & (AUDIO_FRAMES-1)
+
+var SYSTEM_IDS = {
+  nes: 1, snes: 2, megadrive: 3, ps1: 4, n64: 5, saturn: 6, psp: 7,
+  neogeo: 8, capcom: 9, konami: 10, galaga: 11, umk3: 12, ps2: 13
+};
+
+var sab = null, header = null, input = null, fbView = null, audioView = null;
+var core = null;          // adaptador wasm ou demonstração
+var system = 'snes';
+var running = false, paused = false;
+var timer = 0, nextDeadline = 0;
+var audioWrite = 0;       // quadros de áudio escritos desde o início (monotônico)
+
+function post(type, data) {
+  var msg = data || {};
+  msg.type = type;
+  self.postMessage(msg);
+}
+function log(text) { post('log', { text: String(text) }); }
+
+/* ------------------------------------------------------------------ */
+/* Adaptador wasm                                                      */
+/* ------------------------------------------------------------------ */
+function makeWasmCore(instance, systemName) {
+  var ex = instance.exports;
+  var memory = ex.memory;
+  if (!memory) throw new Error('wasm sem export "memory"');
+  ['emu_alloc', 'emu_open', 'emu_run_frame', 'emu_framebuffer_ptr',
+   'emu_framebuffer_width', 'emu_framebuffer_height'].forEach(function (name) {
+    if (typeof ex[name] !== 'function') throw new Error('wasm sem export "' + name + '"');
+  });
+
+  function writeBytes(bytes) {
+    var ptr = ex.emu_alloc(bytes.length) >>> 0;
+    if (!ptr) throw new Error('emu_alloc(' + bytes.length + ') retornou 0');
+    new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+    return ptr;
+  }
+  function free(ptr, len) { if (typeof ex.emu_free === 'function') ex.emu_free(ptr, len); }
+
+  return {
+    kind: 'wasm',
+    open: function (gameBytes, biosBytes) {
+      var sid = SYSTEM_IDS[systemName] || 0;
+      if (biosBytes && biosBytes.length) {
+        if (typeof ex.emu_set_bios === 'function') {
+          var bp = writeBytes(biosBytes);
+          var bst = ex.emu_set_bios(bp, biosBytes.length, sid);
+          free(bp, biosBytes.length);
+          if (bst !== 0) log('emu_set_bios retornou ' + bst + ' (seguindo sem BIOS?)');
+        } else {
+          log('core sem emu_set_bios: BIOS apontada não foi entregue ao core');
+        }
+      }
+      var gp = writeBytes(gameBytes);
+      var st = ex.emu_open(gp, gameBytes.length, sid);
+      free(gp, gameBytes.length);
+      if (st !== 0) throw new Error('emu_open retornou ' + st);
+    },
+    setInput: function (player, buttons, ax, ay) {
+      if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
+    },
+    /* Roda 1 quadro e copia framebuffer+áudio para o SAB.
+       Retorna {w,h,emuUs,renderUs,audioFrames}. */
+    runFrame: function () {
+      var t0 = performance.now();
+      ex.emu_run_frame();
+      var t1 = performance.now();
+
+      var w = Math.min(ex.emu_framebuffer_width() | 0, MAX_W);
+      var h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
+      var stride = typeof ex.emu_framebuffer_stride === 'function'
+        ? (ex.emu_framebuffer_stride() | 0) : w * 4;
+      var ptr = ex.emu_framebuffer_ptr() >>> 0;
+      // memory.buffer pode ter sido realocado (memory.grow) durante o quadro:
+      var src = new Uint8Array(memory.buffer, ptr, stride * h);
+      if (stride === w * 4) {
+        fbView.set(src.subarray(0, w * h * 4));
+      } else {
+        for (var y = 0; y < h; y++) {
+          fbView.set(src.subarray(y * stride, y * stride + w * 4), y * w * 4);
+        }
+      }
+
+      var audioFrames = 0;
+      if (typeof ex.emu_audio_ptr === 'function' && typeof ex.emu_audio_frames === 'function') {
+        audioFrames = Math.max(0, ex.emu_audio_frames() | 0);
+        if (audioFrames > 0) {
+          var aptr = ex.emu_audio_ptr() >>> 0;
+          var samples = new Float32Array(memory.buffer, aptr, audioFrames * 2);
+          writeAudioRing(samples, audioFrames);
+        }
+      }
+
+      // Tempos separados se o core os expõe; senão tudo é "emu" e render=0
+      // (o overlay mostra assim mesmo — nada de inventar divisão).
+      var emuUs = typeof ex.emu_emu_us === 'function' ? ex.emu_emu_us() | 0 : Math.round((t1 - t0) * 1000);
+      var renderUs = typeof ex.emu_render_us === 'function' ? ex.emu_render_us() | 0 : 0;
+      return { w: w, h: h, emuUs: emuUs, renderUs: renderUs, audioFrames: audioFrames };
+    },
+    audioRate: function () {
+      return typeof ex.emu_audio_rate === 'function' ? (ex.emu_audio_rate() | 0) || 48000 : 48000;
+    },
+    targetFps: function () {
+      return typeof ex.emu_target_fps === 'function' ? ex.emu_target_fps() || 60 : 60;
+    },
+    close: function () { if (typeof ex.emu_close === 'function') ex.emu_close(); }
+  };
+}
+
+function writeAudioRing(samples, frames) {
+  for (var i = 0; i < frames; i++) {
+    var idx = ((audioWrite + i) & (AUDIO_FRAMES - 1)) * 2;
+    audioView[idx] = samples[i * 2];
+    audioView[idx + 1] = samples[i * 2 + 1];
+  }
+  audioWrite += frames;
+  Atomics.store(header, 5, audioWrite | 0);
+}
+
+
+async function fetchWasmBytes(url) {
+  var resp = await fetch(url);
+  if (!resp.ok) throw new Error(url + ' -> HTTP ' + resp.status);
+  if (url.indexOf('.b64') < 0) return resp.arrayBuffer();
+  var bin = atob((await resp.text()).replace(/\s+/g, ''));
+  var gz = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
+  var stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).arrayBuffer();
+}
+
+async function loadWasmCore(systemName, wasmUrls) {
+  var imports = {
+    env: {
+      emu_log: function (ptr, len) {
+        // memória ainda não conhecida aqui; o core de verdade registra depois.
+        log('[core] emu_log(' + ptr + ', ' + len + ')');
+      },
+      emu_now_ms: function () { return performance.now(); }
+    }
+  };
+  var lastErr = null;
+  for (var i = 0; i < wasmUrls.length; i++) {
+    try {
+      var bytes = await fetchWasmBytes(wasmUrls[i]);
+      var result = await WebAssembly.instantiate(bytes, imports);
+      var c = makeWasmCore(result.instance, systemName);
+      log('core wasm carregado: ' + wasmUrls[i]);
+      return c;
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('nenhum wasm tentado');
+}
+
+/* ------------------------------------------------------------------ */
+/* Demonstração (sem core): padrão animado 256x224, reage à entrada.   */
+/* Declarada como DEMO no overlay — não é jogo rodando.                */
+/* ------------------------------------------------------------------ */
+function makeDemoCore() {
+  var W = 256, H = 224, frame = 0, px = 120, py = 100, buttons = 0;
+  return {
+    kind: 'demo',
+    open: function () { frame = 0; },
+    setInput: function (player, b) { if (player === 0) buttons = b; },
+    runFrame: function () {
+      var t0 = performance.now();
+      frame++;
+      if (buttons & 1) py = Math.max(8, py - 2);        // cima
+      if (buttons & 2) py = Math.min(H - 24, py + 2);   // baixo
+      if (buttons & 4) px = Math.max(8, px - 2);        // esquerda
+      if (buttons & 8) px = Math.min(W - 24, px + 2);   // direita
+      var t1 = performance.now();
+      var u32 = new Uint32Array(fbView.buffer, FB_OFFSET, W * H);
+      for (var y = 0; y < H; y++) {
+        for (var x = 0; x < W; x++) {
+          var checker = ((x >> 4) + (y >> 4) + (frame >> 4)) & 1;
+          var r = checker ? 38 : 22, g = 30 + ((y * 90 / H) | 0), b = 90 + ((x * 90 / W) | 0);
+          if (x >= px && x < px + 16 && y >= py && y < py + 16) { r = 255; g = 179; b = 64; }
+          if ((buttons & 16) && x >= px - 4 && x < px + 20 && y >= py - 4 && y < py + 20 &&
+              !(x >= px && x < px + 16 && y >= py && y < py + 16)) { r = 76; g = 194; b = 255; }
+          u32[y * W + x] = (255 << 24) | (b << 16) | (g << 8) | r; // RGBA8888 little-endian
+        }
+      }
+      // silêncio na taxa nominal: mantém o ring andando sem estalar
+      var silent = new Float32Array(800 * 2);
+      writeAudioRing(silent, 800);
+      var t2 = performance.now();
+      return {
+        w: W, h: H,
+        emuUs: Math.round((t1 - t0) * 1000),
+        renderUs: Math.round((t2 - t1) * 1000),
+        audioFrames: 800
+      };
+    },
+    audioRate: function () { return 48000; },
+    targetFps: function () { return 60; },
+    close: function () {}
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Laço de quadros: setTimeout com deadline (mensagens entram entre    */
+/* quadros; Atomics.wait bloquearia o laço de eventos do worker).      */
+/* ------------------------------------------------------------------ */
+function step() {
+  if (!running || !core) return;
+  var fps = core.targetFps() || 60;
+  var period = 1000 / fps;
+  var now = performance.now();
+  if (nextDeadline < now - period * 4) nextDeadline = now; // não perseguir atraso velho
+
+  if (!paused) {
+    core.setInput(0, Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000);
+    core.setInput(1, Atomics.load(input, 3), Atomics.load(input, 4) / 1000, Atomics.load(input, 5) / 1000);
+    var r;
+    try {
+      r = core.runFrame();
+    } catch (e) {
+      Atomics.store(header, 7, 3);
+      post('error', { text: 'erro no core: ' + (e && e.message ? e.message : e) });
+      running = false;
+      return;
+    }
+    Atomics.store(header, 1, r.w);
+    Atomics.store(header, 2, r.h);
+    Atomics.store(header, 3, r.emuUs);
+    Atomics.store(header, 4, r.renderUs);
+    Atomics.store(header, 8, core.audioRate());
+    Atomics.store(header, 9, Math.round(fps * 100));
+    Atomics.add(header, 0, 1); // publica o quadro por último
+    Atomics.notify(header, 0);
+  }
+  nextDeadline += period;
+  timer = setTimeout(step, Math.max(0, nextDeadline - performance.now()));
+}
+
+function startLoop() {
+  if (running) return;
+  running = true;
+  nextDeadline = performance.now();
+  Atomics.store(header, 6, 1 | (paused ? 2 : 0));
+  step();
+}
+function stopLoop() {
+  running = false;
+  clearTimeout(timer);
+  if (header) Atomics.store(header, 6, 0);
+}
+
+self.onmessage = async function (ev) {
+  var msg = ev.data || {};
+  try {
+    if (msg.type === 'init') {
+      sab = msg.sab;
+      header = new Int32Array(sab, 0, 64);
+      input = new Int32Array(sab, 256, 64);
+      fbView = new Uint8Array(sab, FB_OFFSET, MAX_W * MAX_H * 4);
+      audioView = new Float32Array(sab, AUDIO_OFFSET, AUDIO_FRAMES * 2);
+      post('ready', {});
+    } else if (msg.type === 'open') {
+      stopLoop();
+      if (core) { try { core.close(); } catch (e) { /* troca de jogo */ } core = null; }
+      system = msg.system || 'snes';
+      audioWrite = 0;
+      Atomics.store(header, 5, 0);
+      try {
+        core = await loadWasmCore(system, msg.wasmUrls || []);
+        Atomics.store(header, 7, 2);
+      } catch (e) {
+        core = makeDemoCore();
+        Atomics.store(header, 7, 1);
+        post('demo', { text: 'core wasm não encontrado (' + (e && e.message ? e.message : e) +
+          ') — padrão de demonstração, nenhum jogo está rodando' });
+      }
+      core.open(new Uint8Array(msg.game), msg.bios ? new Uint8Array(msg.bios) : null);
+      post('opened', { kind: core.kind, system: system });
+      startLoop();
+    } else if (msg.type === 'pause') {
+      paused = !!msg.paused;
+      if (header) Atomics.store(header, 6, (running ? 1 : 0) | (paused ? 2 : 0));
+    } else if (msg.type === 'stop') {
+      stopLoop();
+      if (core) { try { core.close(); } catch (e) { /* fim */ } core = null; }
+      Atomics.store(header, 7, 0);
+    }
+  } catch (e) {
+    if (header) Atomics.store(header, 7, 3);
+    post('error', { text: String(e && e.message ? e.message : e) });
+  }
+};

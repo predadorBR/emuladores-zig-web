@@ -1,0 +1,1346 @@
+
+/* GitHub Pages não deixa mandar COOP/COEP: o service worker coi.js
+   adiciona os cabeçalhos e recarrega 1x p/ liberar SharedArrayBuffer.
+   Sem service worker, segue o fallback single-thread declarado. */
+if ('serviceWorker' in navigator && !window.crossOriginIsolated) {
+  navigator.serviceWorker.register('coi.js').then((reg) => {
+    if (reg.active && !sessionStorage.getItem('coi-reloaded')) {
+      sessionStorage.setItem('coi-reloaded', '1');
+      location.reload();
+    }
+  }).catch(() => {});
+}
+/* Emuladores Zig — casca web, thread principal.
+ *
+ * Responsabilidades: UI (arrastar/clicar para abrir), entrada
+ * (teclado/gamepad/toque), BIOS persistida (OPFS/IndexedDB), apresentação
+ * (WebGPU compute com escala nearest, ou Canvas2D no modo CPU/F9), áudio
+ * (AudioWorklet, com fallback) e overlay de ms emu+render+apres=total.
+ *
+ * Emulação: num Web Worker com SharedArrayBuffer quando a página está
+ * crossOriginIsolated (COOP/COEP — ver serve.py); sem isso, fallback
+ * single-thread NESTA thread, declarado no overlay. O layout do SAB é o
+ * contrato documentado no topo de worker.js; as constantes abaixo são a
+ * cópia do lado daqui (sem arquivo compartilhado, de propósito: a casca é
+ * só estes arquivos — mudou um lado, mude o outro).
+ *
+ * Sem emulator*.wasm ao lado da página, roda o padrão de demonstração,
+ * declarado no overlay. Nenhum jogo/BIOS vai no pacote.
+ */
+'use strict';
+
+/* ---------------- contrato SAB (cópia de worker.js) ---------------- */
+const MAX_W = 1280, MAX_H = 720;
+const FB_OFFSET = 4096;
+const AUDIO_OFFSET = FB_OFFSET + MAX_W * MAX_H * 4;
+const AUDIO_FRAMES = 32768;
+const SAB_BYTES = AUDIO_OFFSET + AUDIO_FRAMES * 2 * 4;
+
+const SYSTEM_IDS = {
+  nes: 1, snes: 2, megadrive: 3, ps1: 4, n64: 5, saturn: 6, psp: 7,
+  neogeo: 8, capcom: 9, konami: 10, galaga: 11, umk3: 12, ps2: 13
+};
+const BIOS_SYSTEMS = ['ps1', 'neogeo', 'saturn', 'ps2'];
+const EXT_SYSTEM = {
+  nes: 'nes', smc: 'snes', sfc: 'snes', fig: 'snes',
+  md: 'megadrive', gen: 'megadrive', smd: 'megadrive',
+  n64: 'n64', z64: 'n64', v64: 'n64',
+  pbp: 'psp', cso: 'psp', elf: 'psp', prx: 'psp'
+  // .iso/.cue/.bin/.chd/.zip são ambíguos (PS1/Saturn/PS2/arcade):
+  // caem no sistema escolhido no seletor, ou ps1 se estiver em Automático.
+};
+
+/* bits de botão (contrato com emu_set_input do core) */
+const BIT = { up: 0, down: 1, left: 2, right: 3, a: 4, b: 5, x: 6, y: 7,
+              l: 8, r: 9, start: 10, select: 11, l2: 12, r2: 13 };
+
+const $ = (id) => document.getElementById(id);
+const els = {
+  stage: $('stage'), overlay: $('overlay'), dropzone: $('dropzone'),
+  dragVeil: $('drag-veil'), status: $('status'), coreStatus: $('core-status'),
+  canvasGpu: $('canvas-gpu'), canvasCpu: $('canvas-cpu'),
+  fileGame: $('file-game'), fileBios: $('file-bios'), selSystem: $('sel-system'),
+  btnRender: $('btn-render'), btnAspect: $('btn-aspect'), btnPause: $('btn-pause'),
+  panel: $('panel'), touch: $('touch'),
+  consoleList: $('console-list'), gamesGrid: $('games-grid'),
+  gamesTitle: $('games-title'), gamesCount: $('games-count'),
+  catalogStatus: $('catalog-status'), catalogSearch: $('catalog-search')
+};
+
+const state = {
+  mode: 'gpu',            // 'gpu' (WebGPU compute) | 'cpu' (Canvas2D) — F9
+  stretch: false,         // false=original (proporção), true=esticado — F10
+  paused: false,
+  gameName: null,
+  system: null,
+  coreKind: 'nenhum',     // 'wasm' | 'demo' | 'nenhum' | 'erro'
+  threadMode: 'single',   // 'worker' | 'single'
+  audioMode: 'mudo',      // 'worklet-sab' | 'worklet-chunks' | 'buffer' | 'mudo'
+  fbW: 0, fbH: 0,
+  emuMs: 0, renderMs: 0, apresMs: 0, fps: 0,
+  lastFrameSeq: -1,
+  lastPresentAt: 0,
+  biosPickSystem: null
+};
+
+function setStatus(text) { els.status.textContent = text; }
+function fmtMs(v) { return v.toFixed(2).padStart(6, ' '); }
+function ema(prev, next, alpha) { return prev === 0 ? next : prev + (next - prev) * alpha; }
+
+/* ================================================================== */
+/* BIOS persistida: OPFS preferido, IndexedDB como fallback.          */
+/* Apontada uma vez pelo usuário; nunca vai dentro do pacote.         */
+/* ================================================================== */
+const biosStore = {
+  backend: null, // 'opfs' | 'idb'
+  async init() {
+    try {
+      if (navigator.storage && navigator.storage.getDirectory) {
+        await navigator.storage.getDirectory();
+        this.backend = 'opfs';
+        return;
+      }
+    } catch (e) { /* cai para IndexedDB */ }
+    this.backend = 'idb';
+  },
+  _idb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('emu-zig-web', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('bios');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async _idbOp(mode, fn) {
+    const db = await this._idb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('bios', mode);
+      const req = fn(tx.objectStore('bios'));
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => db.close();
+    });
+  },
+  async get(system) {
+    try {
+      if (this.backend === 'opfs') {
+        const root = await navigator.storage.getDirectory();
+        const handle = await root.getFileHandle('bios-' + system + '.bin');
+        const file = await handle.getFile();
+        let meta = null;
+        try { meta = JSON.parse(localStorage.getItem('emu-bios-meta-' + system) || 'null'); }
+        catch (e) { meta = null; }
+        return { name: localStorage.getItem('emu-bios-name-' + system) || file.name,
+                 bytes: new Uint8Array(await file.arrayBuffer()), meta };
+      }
+      const rec = await this._idbOp('readonly', (s) => s.get(system));
+      return rec ? { name: rec.name, bytes: new Uint8Array(rec.bytes),
+                     meta: rec.meta || null } : null;
+    } catch (e) { return null; }
+  },
+  /* meta: {source:'servidor'|'apontada', path?, url?, etag?,
+     lastModified?, size?} — origem p/ mostrar na UI e p/ o HEAD
+     de revalidação do bios-server.js não baixar o corpo de novo. */
+  async set(system, name, bytes, meta) {
+    if (this.backend === 'opfs') {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle('bios-' + system + '.bin', { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(bytes);
+      await writable.close();
+      localStorage.setItem('emu-bios-name-' + system, name);
+      if (meta) localStorage.setItem('emu-bios-meta-' + system, JSON.stringify(meta));
+      else localStorage.removeItem('emu-bios-meta-' + system);
+    } else {
+      await this._idbOp('readwrite', (s) =>
+        s.put({ name, bytes: bytes.slice().buffer, meta: meta || null }, system));
+    }
+  },
+  async clear(system) {
+    try {
+      if (this.backend === 'opfs') {
+        const root = await navigator.storage.getDirectory();
+        await root.removeEntry('bios-' + system + '.bin');
+        localStorage.removeItem('emu-bios-name-' + system);
+        localStorage.removeItem('emu-bios-meta-' + system);
+      } else {
+        await this._idbOp('readwrite', (s) => s.delete(system));
+      }
+    } catch (e) { /* já não existia */ }
+  }
+};
+
+async function refreshBiosRows() {
+  for (const row of document.querySelectorAll('.bios-row')) {
+    const system = row.dataset.system;
+    const statusEl = row.querySelector('.bios-status');
+    const rec = await biosStore.get(system);
+    if (rec) {
+      const origem = rec.meta && rec.meta.source === 'servidor'
+        ? 'do servidor: ' + rec.meta.path
+        : 'apontada: ' + rec.name;
+      statusEl.textContent = 'salva (' + origem + ', ' +
+        rec.bytes.length.toLocaleString('pt-BR') + ' bytes, ' +
+        biosStore.backend.toUpperCase() + ')';
+      statusEl.classList.add('ok');
+    } else {
+      statusEl.textContent = 'não salva — vem do servidor ao abrir um jogo, ou aponte uma vez';
+      statusEl.classList.remove('ok');
+    }
+  }
+}
+
+/* ================================================================== */
+/* Entrada: teclado + gamepad + toque -> bitmask P1 (+ eixos)         */
+/* ================================================================== */
+const inputState = { kb: 0, touch: 0, pad: 0, ax: 0, ay: 0 };
+const KEY_BITS = {
+  ArrowUp: BIT.up, ArrowDown: BIT.down, ArrowLeft: BIT.left, ArrowRight: BIT.right,
+  KeyX: BIT.a, KeyZ: BIT.b, KeyS: BIT.x, KeyA: BIT.y,
+  KeyQ: BIT.l, KeyW: BIT.r, Enter: BIT.start,
+  ShiftLeft: BIT.select, ShiftRight: BIT.select
+};
+
+function pollGamepad() {
+  inputState.pad = 0;
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  for (const pad of pads) {
+    if (!pad || !pad.connected) continue;
+    // mapeamento padrão: 0=baixo(B) 1=direita(A) 2=esquerda(Y) 3=topo(X)
+    const map = [[0, BIT.b], [1, BIT.a], [2, BIT.y], [3, BIT.x],
+                 [4, BIT.l], [5, BIT.r], [6, BIT.l2], [7, BIT.r2],
+                 [8, BIT.select], [9, BIT.start],
+                 [12, BIT.up], [13, BIT.down], [14, BIT.left], [15, BIT.right]];
+    for (const [idx, bit] of map) {
+      if (pad.buttons[idx] && pad.buttons[idx].pressed) inputState.pad |= (1 << bit);
+    }
+    const ax = pad.axes[0] || 0, ay = pad.axes[1] || 0;
+    inputState.ax = Math.abs(ax) > 0.18 ? ax : 0;
+    inputState.ay = Math.abs(ay) > 0.18 ? ay : 0;
+    if (inputState.ax < -0.5) inputState.pad |= (1 << BIT.left);
+    if (inputState.ax > 0.5) inputState.pad |= (1 << BIT.right);
+    if (inputState.ay < -0.5) inputState.pad |= (1 << BIT.up);
+    if (inputState.ay > 0.5) inputState.pad |= (1 << BIT.down);
+    break; // P1 = primeiro gamepad conectado
+  }
+}
+function currentButtons() { return inputState.kb | inputState.touch | inputState.pad; }
+
+/* ================================================================== */
+/* Apresentação GPU: WebGPU compute.                                   */
+/* Upload do framebuffer p/ storage buffer -> compute shader escala    */
+/* nearest (original com letterbox, ou esticado) p/ textura -> blit.   */
+/* ================================================================== */
+const WGSL = /* wgsl */`
+struct Params {
+  srcW: u32, srcH: u32, dstW: u32, dstH: u32,
+  stretch: u32, _pad0: u32, _pad1: u32, _pad2: u32,
+};
+@group(0) @binding(0) var<storage, read> fb: array<u32>;
+@group(0) @binding(1) var outTex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+@compute @workgroup_size(8, 8)
+fn csMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let x = gid.x;
+  let y = gid.y;
+  if (x >= params.dstW || y >= params.dstH) { return; }
+  var scaleX = f32(params.dstW) / f32(params.srcW);
+  var scaleY = f32(params.dstH) / f32(params.srcH);
+  if (params.stretch == 0u) {
+    let s = min(scaleX, scaleY);
+    scaleX = s;
+    scaleY = s;
+  }
+  let drawnW = f32(params.srcW) * scaleX;
+  let drawnH = f32(params.srcH) * scaleY;
+  let offX = (f32(params.dstW) - drawnW) * 0.5;
+  let offY = (f32(params.dstH) - drawnH) * 0.5;
+  let fx = f32(x) + 0.5 - offX;
+  let fy = f32(y) + 0.5 - offY;
+  if (fx < 0.0 || fy < 0.0 || fx >= drawnW || fy >= drawnH) {
+    textureStore(outTex, vec2<i32>(i32(x), i32(y)), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    return;
+  }
+  // nearest de verdade: floor, sem filtrar (pixel perfeito)
+  let sx = min(u32(fx / scaleX), params.srcW - 1u);
+  let sy = min(u32(fy / scaleY), params.srcH - 1u);
+  let packed = fb[sy * params.srcW + sx]; // RGBA8888 little-endian: R nos bits baixos
+  let r = f32(packed & 0xffu) / 255.0;
+  let g = f32((packed >> 8u) & 0xffu) / 255.0;
+  let b = f32((packed >> 16u) & 0xffu) / 255.0;
+  textureStore(outTex, vec2<i32>(i32(x), i32(y)), vec4<f32>(r, g, b, 1.0));
+}
+
+@group(0) @binding(0) var blitTex: texture_2d<f32>;
+
+@vertex
+fn vsMain(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+  var pos = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+  // textureLoad = texel exato, sem sampler nem filtro
+  return textureLoad(blitTex, vec2<i32>(i32(frag.x), i32(frag.y)), 0);
+}
+`;
+
+const gpuPresenter = {
+  ok: false, device: null, context: null, format: null,
+  fbBuffer: null, uniformBuffer: null,
+  computePipeline: null, blitPipeline: null,
+  outTexture: null, outW: 0, outH: 0,
+  computeBindGroup: null, blitBindGroup: null,
+  querySet: null, queryBuffer: null, queryReadBuffer: null,
+  gpuMs: 0, queryBusy: false,
+
+  async init() {
+    if (!navigator.gpu) throw new Error('navigator.gpu ausente neste navegador');
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error('sem adaptador WebGPU');
+    const wantTimestamp = adapter.features && adapter.features.has('timestamp-query');
+    this.device = await adapter.requestDevice({
+      requiredFeatures: wantTimestamp ? ['timestamp-query'] : []
+    });
+    this.context = els.canvasGpu.getContext('webgpu');
+    if (!this.context) throw new Error('canvas sem contexto webgpu');
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    this.context.configure({ device: this.device, format: this.format, alphaMode: 'opaque' });
+
+    const module = this.device.createShaderModule({ code: WGSL });
+    this.fbBuffer = this.device.createBuffer({
+      size: MAX_W * MAX_H * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+    this.uniformBuffer = this.device.createBuffer({
+      size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    this.computePipeline = this.device.createComputePipeline({
+      layout: 'auto',
+      compute: { module, entryPoint: 'csMain' }
+    });
+    this.blitPipeline = this.device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vsMain' },
+      fragment: { module, entryPoint: 'fsMain', targets: [{ format: this.format }] },
+      primitive: { topology: 'triangle-list' }
+    });
+    if (wantTimestamp && this.device.features.has('timestamp-query')) {
+      try {
+        this.querySet = this.device.createQuerySet({ type: 'timestamp', count: 2 });
+        this.queryBuffer = this.device.createBuffer({
+          size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
+        });
+        this.queryReadBuffer = this.device.createBuffer({
+          size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+        });
+      } catch (e) { this.querySet = null; }
+    }
+    this.ok = true;
+  },
+
+  ensureOutTexture(w, h) {
+    if (this.outTexture && this.outW === w && this.outH === h) return;
+    if (this.outTexture) this.outTexture.destroy();
+    this.outTexture = this.device.createTexture({
+      size: [w, h], format: 'rgba8unorm',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.outW = w; this.outH = h;
+    this.computeBindGroup = this.device.createBindGroup({
+      layout: this.computePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.fbBuffer } },
+        { binding: 1, resource: this.outTexture.createView() },
+        { binding: 2, resource: { buffer: this.uniformBuffer } }
+      ]
+    });
+    this.blitBindGroup = this.device.createBindGroup({
+      layout: this.blitPipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: this.outTexture.createView() }]
+    });
+  },
+
+  /* fbBytes: Uint8Array RGBA8888 (staging comum, não SAB — writeBuffer
+     não aceita view sobre SharedArrayBuffer em todos os navegadores).
+     Retorna ms de apresentação (GPU via timestamp se houver, senão o
+     tempo de CPU de upload+submit, declarado no README). */
+  present(fbBytes, w, h, stretch) {
+    const t0 = performance.now();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dstW = Math.max(1, Math.round(els.canvasGpu.clientWidth * dpr));
+    const dstH = Math.max(1, Math.round(els.canvasGpu.clientHeight * dpr));
+    if (els.canvasGpu.width !== dstW || els.canvasGpu.height !== dstH) {
+      els.canvasGpu.width = dstW;
+      els.canvasGpu.height = dstH;
+    }
+    this.ensureOutTexture(dstW, dstH);
+    this.device.queue.writeBuffer(this.fbBuffer, 0, fbBytes, 0, w * h * 4);
+    this.device.queue.writeBuffer(this.uniformBuffer, 0,
+      new Uint32Array([w, h, dstW, dstH, stretch ? 1 : 0, 0, 0, 0]));
+
+    const encoder = this.device.createCommandEncoder();
+    const useQuery = this.querySet && !this.queryBusy;
+    const pass = encoder.beginComputePass(useQuery ? {
+      timestampWrites: { querySet: this.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 }
+    } : undefined);
+    pass.setPipeline(this.computePipeline);
+    pass.setBindGroup(0, this.computeBindGroup);
+    pass.dispatchWorkgroups(Math.ceil(dstW / 8), Math.ceil(dstH / 8));
+    pass.end();
+    const renderPass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: this.context.getCurrentTexture().createView(),
+        loadOp: 'clear', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store'
+      }]
+    });
+    renderPass.setPipeline(this.blitPipeline);
+    renderPass.setBindGroup(0, this.blitBindGroup);
+    renderPass.draw(3);
+    renderPass.end();
+    if (useQuery) {
+      encoder.resolveQuerySet(this.querySet, 0, 2, this.queryBuffer, 0);
+      encoder.copyBufferToBuffer(this.queryBuffer, 0, this.queryReadBuffer, 0, 16);
+    }
+    this.device.queue.submit([encoder.finish()]);
+    if (useQuery) {
+      this.queryBusy = true;
+      this.queryReadBuffer.mapAsync(GPUMapMode.READ).then(() => {
+        const times = new BigUint64Array(this.queryReadBuffer.getMappedRange());
+        const ns = Number(times[1] - times[0]);
+        if (ns > 0) this.gpuMs = ns / 1e6;
+        this.queryReadBuffer.unmap();
+        this.queryBusy = false;
+      }).catch(() => { this.queryBusy = false; this.querySet = null; });
+    }
+    const cpuMs = performance.now() - t0;
+    return this.gpuMs > 0 ? Math.max(this.gpuMs, 0.01) : cpuMs;
+  }
+};
+
+/* ================================================================== */
+/* Apresentação CPU: Canvas2D, nearest (imageSmoothing desligado).    */
+/* É o modo CPU do F9 e o fallback quando não há WebGPU.              */
+/* ================================================================== */
+const cpuPresenter = {
+  ctx: els.canvasCpu.getContext('2d'),
+  off: document.createElement('canvas'),
+  present(fbBytes, w, h, stretch) {
+    const t0 = performance.now();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dstW = Math.max(1, Math.round(els.canvasCpu.clientWidth * dpr));
+    const dstH = Math.max(1, Math.round(els.canvasCpu.clientHeight * dpr));
+    if (els.canvasCpu.width !== dstW || els.canvasCpu.height !== dstH) {
+      els.canvasCpu.width = dstW;
+      els.canvasCpu.height = dstH;
+    }
+    if (this.off.width !== w || this.off.height !== h) {
+      this.off.width = w;
+      this.off.height = h;
+    }
+    const offCtx = this.off.getContext('2d');
+    offCtx.putImageData(new ImageData(new Uint8ClampedArray(fbBytes.buffer, fbBytes.byteOffset, w * h * 4), w, h), 0, 0);
+    const ctx = this.ctx;
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, dstW, dstH);
+    let dw = dstW, dh = dstH;
+    if (!stretch) {
+      const s = Math.min(dstW / w, dstH / h);
+      dw = Math.floor(w * s);
+      dh = Math.floor(h * s);
+    }
+    ctx.drawImage(this.off, Math.floor((dstW - dw) / 2), Math.floor((dstH - dh) / 2), dw, dh);
+    return performance.now() - t0;
+  }
+};
+
+function presentFrame(fbBytes, w, h) {
+  if (state.mode === 'gpu' && gpuPresenter.ok) {
+    return gpuPresenter.present(fbBytes, w, h, state.stretch);
+  }
+  return cpuPresenter.present(fbBytes, w, h, state.stretch);
+}
+function applyRenderMode() {
+  const gpuActive = state.mode === 'gpu' && gpuPresenter.ok;
+  els.canvasGpu.hidden = !gpuActive;
+  els.canvasCpu.hidden = gpuActive;
+  els.btnRender.textContent = 'F9 · ' + (gpuActive ? 'GPU' : 'CPU') +
+    (state.mode === 'gpu' && !gpuPresenter.ok ? ' (sem WebGPU)' : '');
+}
+
+/* ================================================================== */
+/* Áudio: AudioWorklet (SAB ou chunks) com fallback p/ agendamento     */
+/* de AudioBuffers. Só começa após gesto do usuário (autoplay).       */
+/* ================================================================== */
+const audio = {
+  ctx: null, node: null, nextBufferTime: 0, ringReadPos: 0, underruns: 0,
+  async start(sab) {
+    if (this.ctx) { if (this.ctx.state === 'suspended') await this.ctx.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { state.audioMode = 'mudo'; return; }
+    this.ctx = new AC({ latencyHint: 'interactive' });
+    try {
+      await this.ctx.audioWorklet.addModule(new URL('audio-worklet.js', location.href));
+      this.node = new AudioWorkletNode(this.ctx, 'emu-audio', {
+        numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+        processorOptions: sab
+          ? { sab, audioOffset: AUDIO_OFFSET, audioFrames: AUDIO_FRAMES, coreRate: 48000 }
+          : { coreRate: 48000 }
+      });
+      this.node.port.onmessage = (ev) => {
+        if (ev.data && ev.data.type === 'stats') this.underruns = ev.data.underruns;
+      };
+      this.node.connect(this.ctx.destination);
+      state.audioMode = sab ? 'worklet-sab' : 'worklet-chunks';
+    } catch (e) {
+      // fallback declarado: chunks agendados com AudioBufferSourceNode
+      this.node = null;
+      state.audioMode = 'buffer';
+      setStatus('AudioWorklet indisponível (' + e.message + ') — áudio por fallback de buffers');
+    }
+    if (this.ctx.state === 'suspended') await this.ctx.resume();
+  },
+  /* samples: Float32Array estéreo intercalado na taxa do core.
+     Usado no single-thread e no fallback de buffers (worker+SAB lê o ring). */
+  pushChunk(samples, coreRate) {
+    if (!this.ctx || samples.length === 0) return;
+    if (this.node && state.audioMode === 'worklet-chunks') {
+      const copy = new Float32Array(samples);
+      this.node.port.postMessage({ type: 'chunk', samples: copy }, [copy.buffer]);
+      return;
+    }
+    if (state.audioMode !== 'buffer') return;
+    const frames = samples.length / 2;
+    const buffer = this.ctx.createBuffer(2, frames, coreRate || 48000);
+    const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
+    for (let i = 0; i < frames; i++) { left[i] = samples[i * 2]; right[i] = samples[i * 2 + 1]; }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(this.ctx.destination);
+    const now = this.ctx.currentTime;
+    if (this.nextBufferTime < now + 0.03) this.nextBufferTime = now + 0.03;
+    src.start(this.nextBufferTime);
+    this.nextBufferTime += buffer.duration;
+    if (this.nextBufferTime > now + 0.25) this.nextBufferTime = now + 0.25; // não acumular atraso
+  },
+  /* fallback de buffers em modo worker: drena o ring do SAB */
+  drainRing(sab) {
+    if (!this.ctx || state.audioMode !== 'buffer' || !sab) return;
+    const header = new Int32Array(sab, 0, 64);
+    const ring = new Float32Array(sab, AUDIO_OFFSET, AUDIO_FRAMES * 2);
+    const write = Atomics.load(header, 5);
+    const rate = Atomics.load(header, 8) || 48000;
+    let available = write - this.ringReadPos;
+    if (available < 0 || available > AUDIO_FRAMES / 2) { this.ringReadPos = write; return; }
+    if (available < 1024) return;
+    const chunk = new Float32Array(available * 2);
+    for (let i = 0; i < available; i++) {
+      const idx = ((this.ringReadPos + i) & (AUDIO_FRAMES - 1)) * 2;
+      chunk[i * 2] = ring[idx];
+      chunk[i * 2 + 1] = ring[idx + 1];
+    }
+    this.ringReadPos += available;
+    this.pushChunk(chunk, rate);
+  }
+};
+
+/* ================================================================== */
+/* Host single-thread (fallback sem crossOriginIsolated/SAB).         */
+/* Mesmo adaptador wasm/demonstração do worker.js, nesta thread —     */
+/* duplicação consciente: a casca não tem arquivo compartilhado.      */
+/* ================================================================== */
+const singleHost = {
+  core: null,
+  fb: new Uint8Array(MAX_W * MAX_H * 4),
+  async open(system, gameBytes, biosBytes, wasmUrls) {
+    this.core = null;
+    try {
+      this.core = await loadWasmCoreHere(system, wasmUrls, this);
+      state.coreKind = 'wasm';
+    } catch (e) {
+      this.core = makeDemoCoreHere(this);
+      state.coreKind = 'demo';
+      setStatus('core wasm não encontrado (' + e.message + ') — padrão de demonstração, nenhum jogo está rodando');
+    }
+    this.core.open(gameBytes, biosBytes);
+  },
+  runFrame(buttons, ax, ay) {
+    if (!this.core) return null;
+    this.core.setInput(0, buttons, ax, ay);
+    return this.core.runFrame();
+  }
+};
+
+
+/* Core publicado como gzip+base64 (emulator.wasm.gz.b64): o upload do
+   repositório público é texto; decodifica aqui e instancia igual. */
+async function fetchWasmBytes(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(url + ' -> HTTP ' + resp.status);
+  if (!url.includes('.b64')) return resp.arrayBuffer();
+  const bin = atob((await resp.text()).replace(/\s+/g, ''));
+  const gz = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
+  if (typeof DecompressionStream === 'undefined')
+    throw new Error('navegador sem DecompressionStream p/ decodificar o core');
+  const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).arrayBuffer();
+}
+
+async function loadWasmCoreHere(system, wasmUrls, host) {
+  const imports = { env: {
+    emu_log: (ptr, len) => console.log('[core] emu_log(' + ptr + ', ' + len + ')'),
+    emu_now_ms: () => performance.now()
+  } };
+  let lastErr = null;
+  for (const url of wasmUrls) {
+    try {
+      const { instance } = await WebAssembly.instantiate(await fetchWasmBytes(url), imports);
+      return makeWasmCoreHere(instance, system, host);
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('nenhum wasm tentado');
+}
+
+function makeWasmCoreHere(instance, system, host) {
+  const ex = instance.exports, memory = ex.memory;
+  if (!memory) throw new Error('wasm sem export "memory"');
+  for (const name of ['emu_alloc', 'emu_open', 'emu_run_frame', 'emu_framebuffer_ptr',
+                      'emu_framebuffer_width', 'emu_framebuffer_height']) {
+    if (typeof ex[name] !== 'function') throw new Error('wasm sem export "' + name + '"');
+  }
+  const writeBytes = (bytes) => {
+    const ptr = ex.emu_alloc(bytes.length) >>> 0;
+    if (!ptr) throw new Error('emu_alloc retornou 0');
+    new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+    return ptr;
+  };
+  const free = (ptr, len) => { if (typeof ex.emu_free === 'function') ex.emu_free(ptr, len); };
+  return {
+    kind: 'wasm',
+    open(gameBytes, biosBytes) {
+      const sid = SYSTEM_IDS[system] || 0;
+      if (biosBytes && biosBytes.length && typeof ex.emu_set_bios === 'function') {
+        const bp = writeBytes(biosBytes);
+        ex.emu_set_bios(bp, biosBytes.length, sid);
+        free(bp, biosBytes.length);
+      }
+      const gp = writeBytes(gameBytes);
+      const st = ex.emu_open(gp, gameBytes.length, sid);
+      free(gp, gameBytes.length);
+      if (st !== 0) throw new Error('emu_open retornou ' + st);
+    },
+    setInput(player, buttons, ax, ay) {
+      if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
+    },
+    runFrame() {
+      const t0 = performance.now();
+      ex.emu_run_frame();
+      const t1 = performance.now();
+      const w = Math.min(ex.emu_framebuffer_width() | 0, MAX_W);
+      const h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
+      const stride = typeof ex.emu_framebuffer_stride === 'function' ? ex.emu_framebuffer_stride() | 0 : w * 4;
+      const src = new Uint8Array(memory.buffer, ex.emu_framebuffer_ptr() >>> 0, stride * h);
+      if (stride === w * 4) host.fb.set(src.subarray(0, w * h * 4));
+      else for (let y = 0; y < h; y++) host.fb.set(src.subarray(y * stride, y * stride + w * 4), y * w * 4);
+      if (typeof ex.emu_audio_ptr === 'function' && typeof ex.emu_audio_frames === 'function') {
+        const frames = Math.max(0, ex.emu_audio_frames() | 0);
+        if (frames > 0) {
+          const samples = new Float32Array(memory.buffer, ex.emu_audio_ptr() >>> 0, frames * 2);
+          audio.pushChunk(samples, typeof ex.emu_audio_rate === 'function' ? ex.emu_audio_rate() : 48000);
+        }
+      }
+      return { w, h,
+        emuUs: typeof ex.emu_emu_us === 'function' ? ex.emu_emu_us() | 0 : Math.round((t1 - t0) * 1000),
+        renderUs: typeof ex.emu_render_us === 'function' ? ex.emu_render_us() | 0 : 0 };
+    }
+  };
+}
+
+function makeDemoCoreHere(host) {
+  const W = 256, H = 224;
+  let frame = 0, px = 120, py = 100, buttons = 0;
+  return {
+    kind: 'demo',
+    open() { frame = 0; },
+    setInput(player, b) { if (player === 0) buttons = b; },
+    runFrame() {
+      const t0 = performance.now();
+      frame++;
+      if (buttons & 1) py = Math.max(8, py - 2);
+      if (buttons & 2) py = Math.min(H - 24, py + 2);
+      if (buttons & 4) px = Math.max(8, px - 2);
+      if (buttons & 8) px = Math.min(W - 24, px + 2);
+      const t1 = performance.now();
+      const u32 = new Uint32Array(host.fb.buffer, 0, W * H);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const checker = ((x >> 4) + (y >> 4) + (frame >> 4)) & 1;
+        let r = checker ? 38 : 22, g = 30 + ((y * 90 / H) | 0), b = 90 + ((x * 90 / W) | 0);
+        if (x >= px && x < px + 16 && y >= py && y < py + 16) { r = 255; g = 179; b = 64; }
+        if ((buttons & 16) && x >= px - 4 && x < px + 20 && y >= py - 4 && y < py + 20 &&
+            !(x >= px && x < px + 16 && y >= py && y < py + 16)) { r = 76; g = 194; b = 255; }
+        u32[y * W + x] = (255 << 24) | (b << 16) | (g << 8) | r;
+      }
+      audio.pushChunk(new Float32Array(800 * 2), 48000);
+      const t2 = performance.now();
+      return { w: W, h: H, emuUs: Math.round((t1 - t0) * 1000), renderUs: Math.round((t2 - t1) * 1000) };
+    }
+  };
+}
+
+/* ================================================================== */
+/* Worker + SAB (caminho principal com COOP/COEP)                     */
+/* ================================================================== */
+const workerHost = {
+  worker: null, sab: null, header: null, input: null, fbSab: null,
+  staging: new Uint8Array(MAX_W * MAX_H * 4),
+  available() {
+    return window.crossOriginIsolated === true &&
+      typeof SharedArrayBuffer !== 'undefined' && typeof Worker !== 'undefined';
+  },
+  init() {
+    this.sab = new SharedArrayBuffer(SAB_BYTES);
+    this.header = new Int32Array(this.sab, 0, 64);
+    this.input = new Int32Array(this.sab, 256, 64);
+    this.fbSab = new Uint8Array(this.sab, FB_OFFSET, MAX_W * MAX_H * 4);
+    this.worker = new Worker(new URL('worker.js', location.href));
+    this.worker.onmessage = (ev) => {
+      const msg = ev.data || {};
+      if (msg.type === 'opened') {
+        state.coreKind = msg.kind;
+        setStatus((msg.kind === 'wasm' ? 'rodando: ' : 'DEMONSTRAÇÃO (sem core wasm): ') +
+          state.gameName + ' [' + msg.system + ']');
+      } else if (msg.type === 'demo') {
+        state.coreKind = 'demo';
+        setStatus(msg.text);
+      } else if (msg.type === 'error') {
+        state.coreKind = 'erro';
+        setStatus('erro: ' + msg.text);
+      } else if (msg.type === 'log') {
+        console.log('[worker]', msg.text);
+      }
+    };
+    this.worker.onerror = (e) => setStatus('erro no worker: ' + e.message);
+    this.worker.postMessage({ type: 'init', sab: this.sab });
+  },
+  open(system, gameBuffer, biosBytes, wasmUrls) {
+    const biosBuffer = biosBytes ? biosBytes.slice().buffer : null;
+    const transfer = biosBuffer ? [gameBuffer, biosBuffer] : [gameBuffer];
+    state.lastFrameSeq = -1;
+    this.worker.postMessage(
+      { type: 'open', system, game: gameBuffer, bios: biosBuffer, wasmUrls }, transfer);
+  },
+  setPaused(paused) { this.worker.postMessage({ type: 'pause', paused }); },
+  writeInput(buttons, ax, ay) {
+    Atomics.store(this.input, 0, buttons);
+    Atomics.store(this.input, 1, Math.round(ax * 1000));
+    Atomics.store(this.input, 2, Math.round(ay * 1000));
+  },
+  /* Se há quadro novo, copia p/ staging comum e devolve tempos; senão null. */
+  pollFrame() {
+    const seq = Atomics.load(this.header, 0);
+    if (seq === state.lastFrameSeq) return null;
+    state.lastFrameSeq = seq;
+    const w = Math.min(Atomics.load(this.header, 1), MAX_W);
+    const h = Math.min(Atomics.load(this.header, 2), MAX_H);
+    if (w <= 0 || h <= 0) return null;
+    this.staging.set(this.fbSab.subarray(0, w * h * 4));
+    return { fb: this.staging, w, h,
+             emuUs: Atomics.load(this.header, 3),
+             renderUs: Atomics.load(this.header, 4) };
+  }
+};
+
+/* ================================================================== */
+/* Abrir jogo                                                          */
+/* ================================================================== */
+function wasmUrlsFor(system) {
+  const override = new URLSearchParams(location.search).get('wasm');
+  if (override) return [new URL(override, location.href).href];
+  return [
+    new URL('emulator.wasm.gz.b64', location.href).href,
+    new URL('emulator.wasm', location.href).href
+  ];
+}
+function detectSystem(fileName) {
+  const chosen = els.selSystem.value;
+  if (chosen !== 'auto') return chosen;
+  const ext = (fileName.split('.').pop() || '').toLowerCase();
+  return EXT_SYSTEM[ext] || 'ps1'; // ambíguo (.iso/.bin/.zip): PS1 é o palpite declarado
+}
+
+/* BIOS de jogo do servidor (catálogo): procura na pasta do jogo e
+   na pasta do console do servidor HTTPS (bios.bin/biox.bin/scph*.bin/
+   neogeo.zip), valida o conteúdo, salva no cache OPFS/IndexedDB e
+   cai p/ a BIOS apontada uma vez se o servidor não tiver.
+   Lógica em bios-server.js (testável no Node com mock fetch).
+   Retorna {bytes, source, path} ou {bytes:null, error}. */
+async function resolveCatalogBios(game) {
+  const system = game.system;
+  if (!window.BiosServer || !BiosServer.isBiosSystem(system)) {
+    return { bytes: null, source: null };
+  }
+  const label = BiosServer.systemLabel(system);
+  const result = await BiosServer.resolveServerBios({
+    system,
+    rom: game.rom,
+    explicitBios: game.bios || null,
+    server: catalogServer(),
+    fetchFn: (url, opts) => fetch(url, opts),
+    store: biosStore,
+    onProgress: (text) => setStatus(text)
+  });
+  for (const a of result.attempts || []) {
+    console.log('[bios ' + system + ']', a.path, '—', a.resultado);
+  }
+  if (result.bytes) {
+    const origem = result.source === 'servidor'
+      ? 'baixada do servidor (' + result.path + '), validada e salva no navegador (' +
+        biosStore.backend.toUpperCase() + ')'
+      : result.source === 'cache'
+        ? 'do cache do navegador (' + (result.path || result.name) + '), já validada'
+        : 'apontada uma vez (' + result.name + '), salva no navegador';
+    setStatus('BIOS de ' + label + ' ' + origem);
+    refreshBiosRows();
+  }
+  return result;
+}
+
+async function openGameBytes(name, gameBuffer, system, biosOverride) {
+  state.gameName = name;
+  state.system = system;
+  state.paused = false;
+  els.btnPause.textContent = '⏸ Pausar';
+  setStatus('abrindo ' + name + ' [' + system + ']…');
+
+  let biosBytes = null;
+  if (biosOverride && biosOverride.bytes) {
+    biosBytes = biosOverride.bytes;
+  } else if (BIOS_SYSTEMS.includes(system)) {
+    // jogo local (arrastar/Abrir arquivo): BIOS salva no navegador
+    // (apontada uma vez ou baixada do servidor antes), validada.
+    const rec = await biosStore.get(system);
+    const verdict = rec && window.BiosServer
+      ? BiosServer.validateBios(system, rec.bytes) : null;
+    if (rec && (!verdict || verdict.ok)) biosBytes = rec.bytes;
+    else setStatus('aviso: ' + (rec
+      ? 'BIOS de ' + system.toUpperCase() + ' salva é inválida (' +
+        verdict.reason + ') — aponte outra em Ajuda/BIOS'
+      : 'BIOS de ' + system.toUpperCase() + ' não apontada (Ajuda/BIOS)') +
+      (['saturn', 'ps2', 'neogeo'].includes(system)
+        ? ' — este sistema exige a BIOS, aponte uma vez e abra de novo'
+        : ' — o core pode recusar ou rodar sem ela'));
+  }
+
+  await audio.start(state.threadMode === 'worker' ? workerHost.sab : null);
+  els.dropzone.hidden = true;
+
+  if (state.threadMode === 'worker') {
+    workerHost.open(system, gameBuffer, biosBytes, wasmUrlsFor(system));
+  } else {
+    try {
+      await singleHost.open(system, new Uint8Array(gameBuffer), biosBytes, wasmUrlsFor(system));
+      setStatus((state.coreKind === 'wasm' ? 'rodando: ' : 'DEMONSTRAÇÃO (sem core wasm): ') +
+        name + ' [' + system + '] — single-thread');
+    } catch (e) {
+      state.coreKind = 'erro';
+      setStatus('erro ao abrir: ' + e.message);
+    }
+  }
+}
+
+async function openGameFile(file, forcedSystem) {
+  if (!file) return;
+  const system = forcedSystem || detectSystem(file.name);
+  const gameBuffer = await file.arrayBuffer();
+  await openGameBytes(file.name, gameBuffer, system);
+}
+
+/* ================================================================== */
+/* Biblioteca: servidor de ROMs + layout do GameLauncher Unity.       */
+/* Coluna 1 = consoles (ordem do Unity/GameLauncher.cs), coluna 2 =   */
+/* jogos em grid; clicar num console filtra, clicar num jogo baixa a  */
+/* ROM sob demanda e inicia. API do server/server.js do repositório:  */
+/*   GET {servidor}/games.json -> {games:[{id,name,rom,maxPlayers,   */
+/*   core}]}; ROM em {servidor}/{rom} (rom já vem "roms/..."), com    */
+/*   CORS liberado. Servidor padrão: jogos.centralnetpi.com.br;       */
+/*   ?server=https://outro troca (e fica salvo no navegador).         */
+/* ================================================================== */
+const CATALOG_PLATFORMS = [
+  // id da casca, rótulo, core do catálogo, no core web? (todos; pesados em interpretador serial)
+  ['nes', 'NES', 'nes', true],
+  ['snes', 'SNES', 'snes', true],
+  ['galaga', 'Galaga', 'galaga', true],
+  ['umk3', 'UMK3', 'umk3', true],
+  ['konami', 'KONAMI (TMNT)', 'konami', true],
+  ['capcom', 'CAPCOM (CPS1)', 'capcom', true],
+  ['neogeo', 'NEOGEO', 'neogeo', true],
+  ['psp', 'PSP', 'psp', true],
+  ['ps1', 'PS1', 'ps1', true],
+  ['ps2', 'PS2', 'ps2', true],
+  ['saturn', 'SATURN', 'saturn', true],
+  ['n64', 'N64', 'n64', true],
+  ['megadrive', 'MEGA DRIVE', 'megadriver', true]
+];
+const catalog = {
+  games: [],          // {id,name,rom,maxPlayers,core,system}
+  selected: 'todos',  // 'todos' | id da casca
+  query: '',
+  loading: false,
+  downloading: null   // id do jogo baixando (um por vez)
+};
+function catalogServer() {
+  const fromUrl = new URLSearchParams(location.search).get('server');
+  if (fromUrl) {
+    try { localStorage.setItem('emu-zig-server', fromUrl); } catch (e) { /* sem storage */ }
+    return fromUrl.replace(/\/+$/, '');
+  }
+  try {
+    const saved = localStorage.getItem('emu-zig-server');
+    if (saved) return saved.replace(/\/+$/, '');
+  } catch (e) { /* sem storage */ }
+  return 'https://jogos.centralnetpi.com.br';
+}
+function catalogSystem(core) {
+  const c = String(core || '').toLowerCase();
+  if (c === 'megadriver' || c === 'megadrive' || c === 'genesis') return 'megadrive';
+  return c;
+}
+function platformLabel(system) {
+  const p = CATALOG_PLATFORMS.find((x) => x[0] === system);
+  return p ? p[1] : system.toUpperCase();
+}
+function platformInWebCore(system) {
+  const p = CATALOG_PLATFORMS.find((x) => x[0] === system);
+  return !!(p && p[3]);
+}
+function romUrl(rom) {
+  // rom vem relativa ao servidor ("roms/snes/Jogo (USA).sfc"):
+  // codifica segmento a segmento p/ preservar as barras.
+  const path = String(rom).replace(/\\/g, '/').replace(/^\/+/, '')
+    .split('/').map(encodeURIComponent).join('/');
+  return catalogServer() + '/' + path;
+}
+function renderCatalog() {
+  const counts = {};
+  for (const g of catalog.games) counts[g.system] = (counts[g.system] || 0) + 1;
+
+  els.consoleList.textContent = '';
+  const mkConsole = (id, label, count) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'console-btn' + (catalog.selected === id ? ' sel' : '');
+    const left = document.createElement('span');
+    left.textContent = label;
+    btn.appendChild(left);
+    const c = document.createElement('span');
+    c.className = 'count';
+    c.textContent = String(count);
+    btn.appendChild(c);
+    btn.addEventListener('click', () => {
+      catalog.selected = id;
+      renderCatalog();
+    });
+    els.consoleList.appendChild(btn);
+  };
+  mkConsole('todos', 'Todos', catalog.games.length);
+  for (const [id, label] of CATALOG_PLATFORMS) {
+    mkConsole(id, label, counts[id] || 0);
+  }
+
+  const q = catalog.query.trim().toLowerCase();
+  const shown = catalog.games.filter((g) =>
+    (catalog.selected === 'todos' || g.system === catalog.selected) &&
+    (!q || g.name.toLowerCase().includes(q)));
+  els.gamesTitle.textContent = catalog.selected === 'todos'
+    ? 'Todos os jogos' : platformLabel(catalog.selected);
+  els.gamesCount.textContent = shown.length === 1 ? '1 jogo' : shown.length + ' jogos';
+
+  els.gamesGrid.textContent = '';
+  if (!shown.length) {
+    const div = document.createElement('div');
+    div.className = 'games-empty';
+    div.textContent = catalog.loading
+      ? 'Carregando catálogo do servidor…'
+      : catalog.games.length
+        ? 'Nenhum jogo aqui' + (q ? ' para “' + catalog.query + '”' : '') +
+          '. Arraste um arquivo ou use Abrir arquivo…'
+        : 'Catálogo vazio ou servidor inacessível. Arraste um arquivo ou use Abrir arquivo…';
+    els.gamesGrid.appendChild(div);
+    return;
+  }
+  for (const g of shown) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'game-card';
+    card.setAttribute('role', 'listitem');
+    const chip = document.createElement('span');
+    chip.className = 'g-chip';
+    chip.textContent = platformLabel(g.system) +
+      (['n64', 'saturn', 'psp', 'ps2', 'ps1'].includes(g.system)
+        ? ' · interpretador na web' : '');
+    const name = document.createElement('span');
+    name.className = 'g-name';
+    name.textContent = g.name;
+    const meta = document.createElement('span');
+    meta.className = 'g-meta';
+    meta.textContent = (g.maxPlayers || 2) + 'P · ' +
+      String(g.rom).split('/').pop();
+    card.append(chip, name, meta);
+    if (catalog.downloading === g.id) card.disabled = true;
+    card.addEventListener('click', () => openCatalogGame(g));
+    els.gamesGrid.appendChild(card);
+  }
+}
+async function loadCatalog() {
+  if (catalog.loading) return;
+  catalog.loading = true;
+  els.catalogStatus.textContent = 'carregando catálogo de ' + catalogServer() + '…';
+  renderCatalog();
+  try {
+    const resp = await fetch(catalogServer() + '/games.json', { mode: 'cors' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+    const list = Array.isArray(data) ? data : (data.games || []);
+    catalog.games = list
+      .filter((g) => g && g.rom)
+      .map((g) => ({
+        id: g.id || g.rom,
+        name: g.name || String(g.rom).split('/').pop(),
+        rom: g.rom,
+        bios: g.bios || null, // opcional: caminho explícito da BIOS no servidor
+        maxPlayers: g.maxPlayers || 2,
+        core: g.core,
+        system: catalogSystem(g.core)
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    els.catalogStatus.textContent = catalog.games.length +
+      ' jogos no servidor — clique num console para filtrar, num jogo para jogar';
+    setStatus('biblioteca pronta: ' + catalog.games.length + ' jogos · ' + catalogServer());
+  } catch (e) {
+    catalog.games = [];
+    els.catalogStatus.textContent = 'não consegui ler o catálogo de ' +
+      catalogServer() + ' (' + e.message + ') — arraste um arquivo ou use Abrir arquivo…';
+    setStatus('catálogo indisponível: ' + e.message);
+  } finally {
+    catalog.loading = false;
+    renderCatalog();
+  }
+}
+async function fetchWithProgress(url, label) {
+  const resp = await fetch(url, { mode: 'cors' });
+  if (!resp.ok) throw new Error(label + ': HTTP ' + resp.status);
+  const total = Number(resp.headers.get('content-length')) || 0;
+  if (!resp.body || !resp.body.getReader) return resp.arrayBuffer();
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    got += value.length;
+    setStatus('baixando ' + label + '… ' +
+      (got / 1048576).toFixed(1) + ' MB' +
+      (total ? ' de ' + (total / 1048576).toFixed(1) + ' MB' : ''));
+  }
+  const out = new Uint8Array(got);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.length; }
+  return out.buffer;
+}
+async function openCatalogGame(game) {
+  if (catalog.downloading) return;
+  if (!platformInWebCore(game.system)) {
+    setStatus(platformLabel(game.system) + ' não está no core web');
+    return;
+  }
+  catalog.downloading = game.id;
+  renderCatalog();
+  try {
+    // BIOS primeiro (PS1/Saturn/PS2/NeoGeo): procura no servidor na
+    // pasta do jogo e na do console, valida e cacheia; fallback é a
+    // apontada uma vez. Sistema que exige BIOS sem nenhuma das duas:
+    // erro claro e nem baixa a ROM à toa. PS1 sem BIOS segue no HLE.
+    let bios = null;
+    if (BIOS_SYSTEMS.includes(game.system)) {
+      bios = await resolveCatalogBios(game);
+      if (!bios.bytes) {
+        if (window.BiosServer && BiosServer.biosRequired(game.system)) {
+          setStatus('erro: ' + bios.error);
+          els.panel.hidden = false; // abre Ajuda/BIOS p/ apontar uma vez
+          els.dropzone.hidden = false;
+          return;
+        }
+        setStatus('aviso: ' + bios.error +
+          ' Seguindo sem BIOS (HLE de reserva do PS1).');
+        bios = null;
+      }
+    }
+    let rom = game.rom;
+    let buffer;
+    if (/\.cue$/i.test(rom)) {
+      // .cue sozinho não é o jogo: baixa a track de dados que ele
+      // aponta (sob demanda, da mesma pasta no servidor). Tracks
+      // de áudio extras não entram nesta etapa — declarado.
+      setStatus('lendo o .cue de ' + game.name + '…');
+      const cueResp = await fetch(romUrl(rom), { mode: 'cors' });
+      if (!cueResp.ok) throw new Error('.cue: HTTP ' + cueResp.status);
+      const cueText = await cueResp.text();
+      const files = [...cueText.matchAll(/FILE\s+"([^"]+)"/gi)].map((m) => m[1]);
+      const dataFile = files.find((f) => /\.(bin|iso)$/i.test(f)) || files[0];
+      if (!dataFile) throw new Error('.cue sem FILE de dados');
+      const dir = rom.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+      rom = (dir ? dir + '/' : '') + dataFile;
+      if (files.length > 1) {
+        setStatus('aviso: ' + game.name + ' tem ' + files.length +
+          ' tracks; baixando só a de dados (' + dataFile + ') nesta etapa');
+      }
+    }
+    buffer = await fetchWithProgress(romUrl(rom), game.name);
+    const fileName = rom.split('/').pop();
+    await openGameBytes(fileName, buffer, game.system, bios);
+  } catch (e) {
+    setStatus('erro ao baixar ' + game.name + ': ' + e.message);
+    els.dropzone.hidden = false;
+  } finally {
+    catalog.downloading = null;
+    renderCatalog();
+  }
+}
+
+/* ================================================================== */
+/* Overlay + laço principal                                            */
+/* ================================================================== */
+let overlayAt = 0;
+function updateOverlay(now) {
+  if (now - overlayAt < 250) return;
+  overlayAt = now;
+  const total = state.emuMs + state.renderMs + state.apresMs;
+  const mode = state.mode === 'gpu' && gpuPresenter.ok ? 'GPU (WebGPU compute)' : 'CPU (Canvas2D)';
+  const thread = state.threadMode === 'worker'
+    ? 'worker+SAB (crossOriginIsolated)'
+    : 'SINGLE-THREAD (sem COOP/COEP)';
+  const core = state.coreKind === 'wasm' ? 'core wasm'
+    : state.coreKind === 'demo' ? 'DEMO sem core wasm'
+    : state.coreKind;
+  els.overlay.textContent =
+    mode + ' · ' + (state.stretch ? 'esticado' : 'original') + ' nearest' +
+    (state.paused ? ' · PAUSADO' : '') + '\n' +
+    'emu ' + fmtMs(state.emuMs) + ' + render ' + fmtMs(state.renderMs) +
+    ' + apres ' + fmtMs(state.apresMs) + ' = ' + fmtMs(total) + ' ms\n' +
+    state.fps.toFixed(1) + ' fps · ' + (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
+    ' · ' + core + '\n' +
+    thread + ' · áudio ' + state.audioMode +
+    (audio.underruns ? ' (underrun ' + audio.underruns + '/s)' : '');
+}
+
+function mainLoop(now) {
+  requestAnimationFrame(mainLoop);
+  pollGamepad();
+  const buttons = currentButtons();
+
+  let frame = null;
+  if (state.threadMode === 'worker') {
+    workerHost.writeInput(buttons, inputState.ax, inputState.ay);
+    if (!state.paused) frame = workerHost.pollFrame();
+    audio.drainRing(workerHost.sab);
+  } else if (!state.paused && singleHost.core) {
+    const r = singleHost.runFrame(buttons, inputState.ax, inputState.ay);
+    if (r) frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+  }
+
+  if (frame) {
+    const apres = presentFrame(frame.fb, frame.w, frame.h);
+    state.fbW = frame.w;
+    state.fbH = frame.h;
+    state.emuMs = ema(state.emuMs, frame.emuUs / 1000, 0.12);
+    state.renderMs = ema(state.renderMs, frame.renderUs / 1000, 0.12);
+    state.apresMs = ema(state.apresMs, apres, 0.12);
+    if (state.lastPresentAt > 0) {
+      const inst = 1000 / Math.max(1, now - state.lastPresentAt);
+      state.fps = ema(state.fps, Math.min(inst, 240), 0.08);
+    }
+    state.lastPresentAt = now;
+  }
+  updateOverlay(now);
+}
+
+/* ================================================================== */
+/* UI: F9/F10/F11, arrastar, clicar, BIOS, toque                      */
+/* ================================================================== */
+function toggleRenderMode() {
+  if (state.mode === 'gpu') {
+    state.mode = 'cpu';
+  } else if (gpuPresenter.ok) {
+    state.mode = 'gpu';
+  } else {
+    setStatus('WebGPU indisponível neste navegador — segue em CPU (Canvas2D)');
+    return;
+  }
+  applyRenderMode();
+  setStatus('renderização: ' + (state.mode === 'gpu' ? 'GPU (WebGPU compute)' : 'CPU (Canvas2D)') + ' [F9]');
+}
+function toggleAspect() {
+  state.stretch = !state.stretch;
+  els.btnAspect.textContent = 'F10 · ' + (state.stretch ? 'Esticado' : 'Original');
+  setStatus('proporção: ' + (state.stretch ? 'esticado' : 'original') + ', nearest [F10]');
+}
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else els.stage.requestFullscreen().catch((e) => setStatus('tela cheia recusada: ' + e.message));
+}
+function togglePause() {
+  state.paused = !state.paused;
+  els.btnPause.textContent = state.paused ? '▶ Retomar' : '⏸ Pausar';
+  if (state.threadMode === 'worker') workerHost.setPaused(state.paused);
+}
+
+function wireUi() {
+  const openPicker = () => els.fileGame.click();
+  $('btn-open').addEventListener('click', openPicker);
+  $('btn-library').addEventListener('click', () => {
+    els.dropzone.hidden = !els.dropzone.hidden;
+    if (!els.dropzone.hidden && !catalog.games.length && !catalog.loading) loadCatalog();
+  });
+  $('btn-catalog-refresh').addEventListener('click', loadCatalog);
+  els.catalogSearch.addEventListener('input', () => {
+    catalog.query = els.catalogSearch.value;
+    renderCatalog();
+  });
+  els.fileGame.addEventListener('change', () => {
+    openGameFile(els.fileGame.files[0]);
+    els.fileGame.value = '';
+  });
+
+  let dragDepth = 0;
+  const draggingFiles = (e) => e.dataTransfer &&
+    Array.from(e.dataTransfer.types || []).includes('Files');
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    if (!draggingFiles(e)) return;
+    dragDepth++;
+    els.dragVeil.hidden = false;
+  });
+  window.addEventListener('dragleave', (e) => { e.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; els.dragVeil.hidden = true; } });
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    els.dragVeil.hidden = true;
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) openGameFile(file);
+  });
+
+  els.btnRender.addEventListener('click', toggleRenderMode);
+  els.btnAspect.addEventListener('click', toggleAspect);
+  $('btn-full').addEventListener('click', toggleFullscreen);
+  els.btnPause.addEventListener('click', togglePause);
+  $('btn-touch').addEventListener('click', () => { els.touch.hidden = !els.touch.hidden; });
+  $('btn-help').addEventListener('click', () => { els.panel.hidden = !els.panel.hidden; });
+  $('btn-panel-close').addEventListener('click', () => { els.panel.hidden = true; });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'F9') { e.preventDefault(); toggleRenderMode(); return; }
+    if (e.code === 'F10') { e.preventDefault(); toggleAspect(); return; }
+    if (e.code === 'F11') { e.preventDefault(); toggleFullscreen(); return; }
+    const bit = KEY_BITS[e.code];
+    if (bit !== undefined) {
+      if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+      inputState.kb |= (1 << bit);
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    const bit = KEY_BITS[e.code];
+    if (bit !== undefined) inputState.kb &= ~(1 << bit);
+  });
+  window.addEventListener('blur', () => { inputState.kb = 0; inputState.touch = 0; });
+  window.addEventListener('gamepadconnected', (e) =>
+    setStatus('gamepad conectado: ' + e.gamepad.id));
+
+  for (const btn of els.touch.querySelectorAll('button[data-bit]')) {
+    const bit = Number(btn.dataset.bit);
+    const on = (e) => { e.preventDefault(); inputState.touch |= (1 << bit); btn.classList.add('pressed'); };
+    const off = (e) => { e.preventDefault(); inputState.touch &= ~(1 << bit); btn.classList.remove('pressed'); };
+    btn.addEventListener('pointerdown', on);
+    btn.addEventListener('pointerup', off);
+    btn.addEventListener('pointercancel', off);
+    btn.addEventListener('pointerleave', off);
+    btn.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) {
+    els.touch.hidden = false;
+  }
+
+  for (const row of document.querySelectorAll('.bios-row')) {
+    const system = row.dataset.system;
+    row.querySelector('.bios-pick').addEventListener('click', () => {
+      state.biosPickSystem = system;
+      els.fileBios.click();
+    });
+    row.querySelector('.bios-clear').addEventListener('click', async () => {
+      await biosStore.clear(system);
+      await refreshBiosRows();
+      setStatus('BIOS de ' + system.toUpperCase() + ' removida do navegador');
+    });
+  }
+  els.fileBios.addEventListener('change', async () => {
+    const file = els.fileBios.files[0];
+    els.fileBios.value = '';
+    if (!file || !state.biosPickSystem) return;
+    const system = state.biosPickSystem;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    // mesma validação da BIOS do servidor: arquivo errado não salva
+    if (window.BiosServer) {
+      const verdict = BiosServer.validateBios(system, bytes);
+      if (!verdict.ok) {
+        setStatus('erro: "' + file.name + '" não foi salva — ' + verdict.reason +
+          '. Esperado: ' + BiosServer.expectedDescription(system) + '.');
+        return;
+      }
+    }
+    await biosStore.set(system, file.name, bytes,
+      { source: 'apontada', size: bytes.length });
+    await refreshBiosRows();
+    setStatus('BIOS de ' + system.toUpperCase() + ' salva: ' + file.name +
+      ' (' + biosStore.backend.toUpperCase() + ') — vale já no próximo jogo aberto');
+  });
+}
+
+/* ================================================================== */
+/* Início                                                              */
+/* ================================================================== */
+async function init() {
+  wireUi();
+  renderCatalog();
+  loadCatalog(); // biblioteca já aparece por padrão, lista do servidor
+  await biosStore.init();
+  await refreshBiosRows();
+
+  if (workerHost.available()) {
+    state.threadMode = 'worker';
+    workerHost.init();
+  } else {
+    state.threadMode = 'single';
+  }
+
+  try {
+    await gpuPresenter.init();
+    state.mode = 'gpu';
+    els.coreStatus.textContent = 'WebGPU ok · thread: ' +
+      (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)') +
+      ' · core: emulator-<sistema>.wasm / emulator.wasm (ausente = demonstração)';
+  } catch (e) {
+    state.mode = 'cpu';
+    els.coreStatus.textContent = 'sem WebGPU (' + e.message + ') — apresentação Canvas2D · thread: ' +
+      (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)');
+  }
+  applyRenderMode();
+  requestAnimationFrame(mainLoop);
+}
+
+init();

@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Emuladores Zig — web</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="toolbar">
+  <strong class="brand">Emuladores Zig <span>web</span></strong>
+
+  <button id="btn-library" type="button" title="Mostrar a biblioteca de jogos do servidor">🎮 Biblioteca</button>
+  <button id="btn-open" type="button" title="Abrir jogo do seu aparelho (ou arraste o arquivo para a janela)">📂 Abrir arquivo…</button>
+  <input id="file-game" type="file" hidden
+    accept=".nes,.smc,.sfc,.fig,.md,.gen,.smd,.sms,.gg,.pce,.n64,.z64,.v64,.gb,.gbc,.gba,.iso,.cue,.bin,.chd,.pbp,.cso,.elf,.prx,.img,.zip,.7z,.rom,.a26,.lnx,.ws,.wsc,.ngp,.ngc">
+
+  <label class="sys-label" for="sel-system">Sistema</label>
+  <select id="sel-system" title="Automático detecta pela extensão; troque se o arquivo for ambíguo (.bin/.iso/.zip)">
+    <option value="auto" selected>Automático</option>
+    <option value="nes">NES</option>
+    <option value="snes">SNES</option>
+    <option value="megadrive">Mega Drive</option>
+    <option value="ps1">PS1</option>
+    <option value="n64">N64</option>
+    <option value="saturn">Saturn</option>
+    <option value="psp">PSP</option>
+    <option value="neogeo">NeoGeo</option>
+    <option value="capcom">Capcom CPS1</option>
+    <option value="konami">Konami (TMNT)</option>
+    <option value="galaga">Galaga</option>
+    <option value="umk3">UMK3</option>
+    <option value="ps2">PS2</option>
+  </select>
+
+  <span class="sep" aria-hidden="true"></span>
+  <button id="btn-render" type="button" title="F9 — alterna renderização CPU/GPU">F9 · GPU</button>
+  <button id="btn-aspect" type="button" title="F10 — alterna original (proporção) / esticado, sempre nearest">F10 · Original</button>
+  <button id="btn-full" type="button" title="F11 — tela cheia">F11 · Tela cheia</button>
+  <button id="btn-pause" type="button" title="Pausar/retomar a emulação">⏸ Pausar</button>
+  <button id="btn-touch" type="button" title="Mostrar/ocultar controles de toque">🎮 Toque</button>
+  <button id="btn-help" type="button" title="Ajuda, controles e BIOS">? Ajuda/BIOS</button>
+</header>
+
+<main id="stage">
+  <!-- Dois canvas: um contexto por canvas (webgpu OU 2d). F9 alterna a visibilidade. -->
+  <canvas id="canvas-gpu"></canvas>
+  <canvas id="canvas-cpu" hidden></canvas>
+
+  <div id="overlay" aria-live="off">iniciando…</div>
+
+  <!-- Biblioteca (layout do GameLauncher Unity): coluna 1 consoles,
+       coluna 2 jogos em grid. Já aparece por padrão ao abrir; clicar
+       num console filtra (SNES mostra só SNES); clicar num jogo baixa
+       a ROM sob demanda do servidor e inicia. -->
+  <section id="dropzone" aria-label="Biblioteca de jogos">
+    <div class="launcher">
+      <div class="launcher-head">
+        <div>
+          <p class="drop-big">Biblioteca de jogos</p>
+          <p class="drop-small" id="catalog-status">carregando catálogo do servidor…</p>
+        </div>
+        <div class="launcher-actions">
+          <input id="catalog-search" type="search" placeholder="Buscar jogo…" aria-label="Buscar jogo">
+          <button id="btn-catalog-refresh" type="button" title="Recarregar o catálogo do servidor">🔄 Atualizar</button>
+          <label class="file-button" for="file-game" title="Abrir um jogo do seu aparelho">📂 Abrir arquivo…</label>
+        </div>
+      </div>
+      <div class="launcher-cols">
+        <nav id="console-list" aria-label="Consoles"></nav>
+        <div class="games-pane">
+          <div class="games-head">
+            <strong id="games-title">Todos</strong>
+            <span id="games-count"></span>
+          </div>
+          <div id="games-grid" role="list"></div>
+        </div>
+      </div>
+      <p class="drop-small launcher-foot">
+        Clique num jogo para baixar e jogar, arraste um arquivo para a janela,
+        ou use <em>Abrir arquivo…</em> (input file). A ROM vem sob demanda do
+        servidor e fica só no seu navegador; nada é enviado de volta.
+        BIOS (PS1/NeoGeo/Saturn/PS2): ao abrir um jogo do servidor ela é
+        procurada no próprio servidor (<code>bios.bin</code>/<code>biox.bin</code>/
+        <code>scph*.bin</code>/<code>neogeo.zip</code> na pasta do jogo ou na do
+        console, ex.: <code>roms/ps1/biox.bin</code>), validada e salva no
+        navegador; se não estiver lá, aponte uma vez em <em>Ajuda/BIOS</em>.
+        <span id="core-status">core wasm: procurando…</span>
+      </p>
+    </div>
+  </section>
+
+  <div id="drag-veil" hidden>
+    <div class="drag-veil-card">
+      <div class="drag-veil-arrow" aria-hidden="true">⬇</div>
+      <span>Solte para iniciar o jogo</span>
+    </div>
+  </div>
+
+  <!-- Controles de toque (pointer events; bits iguais aos do teclado/gamepad) -->
+  <div id="touch" hidden>
+    <div class="touch-dpad">
+      <button type="button" data-bit="0" class="t-up" aria-label="Cima">▲</button>
+      <button type="button" data-bit="2" class="t-left" aria-label="Esquerda">◀</button>
+      <button type="button" data-bit="3" class="t-right" aria-label="Direita">▶</button>
+      <button type="button" data-bit="1" class="t-down" aria-label="Baixo">▼</button>
+    </div>
+    <div class="touch-mid">
+      <button type="button" data-bit="11">Select</button>
+      <button type="button" data-bit="10">Start</button>
+    </div>
+    <div class="touch-face">
+      <button type="button" data-bit="6" class="t-x">X</button>
+      <button type="button" data-bit="7" class="t-y">Y</button>
+      <button type="button" data-bit="4" class="t-a">A</button>
+      <button type="button" data-bit="5" class="t-b">B</button>
+    </div>
+  </div>
+</main>
+
+<aside id="panel" hidden>
+  <button id="btn-panel-close" type="button" aria-label="Fechar">✕</button>
+
+  <h2>BIOS — do servidor ou apontada uma vez</h2>
+  <p class="hint">
+    Ao abrir um jogo do catálogo de PS1/Saturn/PS2/NeoGeo, a BIOS é procurada
+    no servidor de jogos: primeiro na pasta do jogo, depois na pasta do
+    console (<code>bios.bin</code>, <code>biox.bin</code>, <code>scph*.bin</code>
+    ou <code>neogeo.zip</code> — ex.: <code>roms/ps1/bomberman/biox.bin</code>,
+    senão <code>roms/ps1/biox.bin</code>). O conteúdo é validado
+    (tamanho/assinatura) e ela fica salva no seu navegador (OPFS; se não
+    houver, IndexedDB), reusada nas próximas visitas sem baixar de novo.
+    Se o servidor não tiver, aponte uma vez aqui embaixo — também fica salva.
+    Nenhuma BIOS vai dentro do pacote web: só download sob demanda do seu
+    servidor, ao clicar num jogo.
+  </p>
+  <div id="bios-list">
+    <div class="bios-row" data-system="ps1">
+      <span class="bios-name">PS1</span>
+      <span class="bios-status">verificando…</span>
+      <button type="button" class="bios-pick">Apontar…</button>
+      <button type="button" class="bios-clear" title="Remover a BIOS salva">✕</button>
+    </div>
+    <div class="bios-row" data-system="neogeo">
+      <span class="bios-name">NeoGeo</span>
+      <span class="bios-status">verificando…</span>
+      <button type="button" class="bios-pick">Apontar…</button>
+      <button type="button" class="bios-clear" title="Remover a BIOS salva">✕</button>
+    </div>
+    <div class="bios-row" data-system="saturn">
+      <span class="bios-name">Saturn</span>
+      <span class="bios-status">verificando…</span>
+      <button type="button" class="bios-pick">Apontar…</button>
+      <button type="button" class="bios-clear" title="Remover a BIOS salva">✕</button>
+    </div>
+    <div class="bios-row" data-system="ps2">
+      <span class="bios-name">PS2</span>
+      <span class="bios-status">verificando…</span>
+      <button type="button" class="bios-pick">Apontar…</button>
+      <button type="button" class="bios-clear" title="Remover a BIOS salva">✕</button>
+    </div>
+  </div>
+  <input id="file-bios" type="file" hidden>
+
+  <h2>Teclas</h2>
+  <table class="keys">
+    <tr><td>F9</td><td>Renderização CPU ⇄ GPU (WebGPU compute)</td></tr>
+    <tr><td>F10</td><td>Original (proporção) ⇄ esticado — sempre nearest, pixel perfeito</td></tr>
+    <tr><td>F11</td><td>Tela cheia</td></tr>
+    <tr><td>Setas</td><td>Direcional (P1)</td></tr>
+    <tr><td>Z / X</td><td>B / A</td></tr>
+    <tr><td>A / S</td><td>Y / X</td></tr>
+    <tr><td>Q / W</td><td>L / R</td></tr>
+    <tr><td>Enter / Shift</td><td>Start / Select</td></tr>
+  </table>
+  <p class="hint">
+    Gamepad: mapeamento padrão (direcional, analógico esquerdo, A/B/X/Y, L/R, Start/Select).
+    No celular/tablet, botão <em>Toque</em> mostra os controles na tela.
+  </p>
+
+  <h2>Overlay de desempenho</h2>
+  <p class="hint">
+    <code>emu + render + apres = total</code>, em ms por quadro:
+    <strong>emu</strong> = CPU do console no core; <strong>render</strong> = desenho do
+    framebuffer no core; <strong>apres</strong> = upload + escala nearest + apresentação
+    (WebGPU compute no modo GPU, Canvas2D no modo CPU). Sem isolamento cross-origin
+    (COOP/COEP) a casca roda single-thread e o overlay declara isso.
+  </p>
+</aside>
+
+<footer id="statusbar"><span id="status">pronto — arraste um jogo ou clique em Abrir jogo</span></footer>
+
+<!-- bios-server.js: lógica da BIOS do servidor (script clássico,
+     global BiosServer; o app.js é módulo e roda depois dele) -->
+<script src="bios-server.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
