@@ -34,7 +34,7 @@
   </select>
 
   <span class="sep" aria-hidden="true"></span>
-  <button id="btn-render" type="button" title="F9 — alterna renderização CPU/GPU">F9 · GPU</button>
+  <button id="btn-render" type="button" title="F9 — cicla a apresentação: automático → WebGPU → WebGL2 → WebGL1 → Canvas2D (só os suportados)">F9 · Automático</button>
   <button id="btn-aspect" type="button" title="F10 — alterna original (proporção) / esticado, sempre nearest">F10 · Original</button>
   <button id="btn-full" type="button" title="F11 — tela cheia">F11 · Tela cheia</button>
   <button id="btn-pause" type="button" title="Pausar/retomar a emulação">⏸ Pausar</button>
@@ -43,9 +43,14 @@
 </header>
 
 <main id="stage">
-  <!-- Dois canvas: um contexto por canvas (webgpu OU 2d). F9 alterna a visibilidade. -->
-  <canvas id="canvas-gpu"></canvas>
-  <canvas id="canvas-cpu" hidden></canvas>
+  <!-- Um canvas por caminho de apresentação (um canvas só aceita um
+       tipo de contexto): WebGPU → WebGL2 → WebGL1 → Canvas2D.
+       Só o caminho ativo fica visível; a seleção automática testa e
+       mede todos os suportados, e o F9 cicla entre eles. -->
+  <canvas id="canvas-webgpu" hidden aria-label="Apresentação WebGPU"></canvas>
+  <canvas id="canvas-webgl2" hidden aria-label="Apresentação WebGL2"></canvas>
+  <canvas id="canvas-webgl1" hidden aria-label="Apresentação WebGL1"></canvas>
+  <canvas id="canvas-canvas2d" hidden aria-label="Apresentação Canvas2D"></canvas>
 
   <div id="overlay" aria-live="off">iniciando…</div>
 
@@ -164,7 +169,7 @@
 
   <h2>Teclas</h2>
   <table class="keys">
-    <tr><td>F9</td><td>Renderização CPU ⇄ GPU (WebGPU compute)</td></tr>
+    <tr><td>F9</td><td>Apresentação: automático → WebGPU → WebGL2 → WebGL1 → Canvas2D → automático (só os caminhos suportados neste aparelho)</td></tr>
     <tr><td>F10</td><td>Original (proporção) ⇄ esticado — sempre nearest, pixel perfeito</td></tr>
     <tr><td>F11</td><td>Tela cheia</td></tr>
     <tr><td>Setas</td><td>Direcional (P1)</td></tr>
@@ -178,21 +183,40 @@
     No celular/tablet, botão <em>Toque</em> mostra os controles na tela.
   </p>
 
-  <h2>Overlay de desempenho</h2>
+  <h2>Apresentação e overlay de desempenho</h2>
+  <p class="hint">
+    A apresentação segue a cadeia <strong>WebGPU → WebGL2 → WebGL1 →
+    Canvas2D</strong>: ao abrir, a casca testa cada caminho, mede o ms de
+    apresentação de cada um suportado numa bancada curta (upload + escala
+    nearest até terminar, sem vsync/compositor) e escolhe o automático por
+    capacidade + ms — maior capacidade vence dentro da tolerância do melhor
+    ms, caminho muito lento perde. O <strong>F9</strong> cicla automático e os
+    caminhos suportados, para comparar no aparelho. Isto é só apresentação
+    (upload + escala nearest, original ou esticado no F10, pixel perfeito):
+    o <strong>raster continua na CPU, dentro do core wasm</strong> — nenhum
+    caminho desenha o jogo na GPU.
+  </p>
   <p class="hint">
     <code>emu + render + apres = total</code>, em ms por quadro:
     <strong>emu</strong> = CPU do console no core; <strong>render</strong> = desenho do
-    framebuffer no core; <strong>apres</strong> = upload + escala nearest + apresentação
-    (WebGPU compute no modo GPU, Canvas2D no modo CPU). Sem isolamento cross-origin
-    (COOP/COEP) a casca roda single-thread e o overlay declara isso.
+    framebuffer no core (CPU wasm); <strong>apres</strong> = upload + escala nearest +
+    apresentação no caminho nomeado na primeira linha do overlay (com o ms da
+    bancada). No quadro normal, o ms de apres é o que dá para medir sem
+    sincronizar — o overlay diz qual: <em>compute GPU</em> (timestamp do
+    WebGPU), <em>upload+submit CPU</em> (WebGL/WebGPU sem timestamp, um piso,
+    pois a GPU termina assíncrona) ou <em>CPU</em> (Canvas2D). Sem isolamento
+    cross-origin (COOP/COEP) a casca roda single-thread e o overlay declara isso.
   </p>
 </aside>
 
 <footer id="statusbar"><span id="status">pronto — arraste um jogo ou clique em Abrir jogo</span></footer>
 
 <!-- bios-server.js: lógica da BIOS do servidor (script clássico,
-     global BiosServer; o app.js é módulo e roda depois dele) -->
+     global BiosServer; o app.js é módulo e roda depois dele)
+     presenter-selection.js: cadeia WebGPU/WebGL2/WebGL1/Canvas2D,
+     escolha automática por capacidade+ms (global PresenterSelection) -->
 <script src="bios-server.js"></script>
+<script src="presenter-selection.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>

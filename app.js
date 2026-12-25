@@ -1,4 +1,3 @@
-
 /* GitHub Pages não deixa mandar COOP/COEP: o service worker coi.js
    adiciona os cabeçalhos e recarrega 1x p/ liberar SharedArrayBuffer.
    Sem service worker, segue o fallback single-thread declarado. */
@@ -13,9 +12,16 @@ if ('serviceWorker' in navigator && !window.crossOriginIsolated) {
 /* Emuladores Zig — casca web, thread principal.
  *
  * Responsabilidades: UI (arrastar/clicar para abrir), entrada
- * (teclado/gamepad/toque), BIOS persistida (OPFS/IndexedDB), apresentação
- * (WebGPU compute com escala nearest, ou Canvas2D no modo CPU/F9), áudio
- * (AudioWorklet, com fallback) e overlay de ms emu+render+apres=total.
+ * (teclado/gamepad/toque), BIOS persistida (OPFS/IndexedDB), apresentação,
+ * áudio (AudioWorklet, com fallback) e overlay de ms emu+render+apres=total.
+ *
+ * Apresentação em cadeia, por capacidade: WebGPU (compute) -> WebGL2 ->
+ * WebGL1 -> Canvas2D. A seleção automática mede o ms de apresentação de
+ * cada caminho suportado numa bancada curta e escolhe pela regra de
+ * presenter-selection.js (capacidade + ms); F9 cicla automático e os
+ * caminhos suportados. Isto é só upload do framebuffer + escala nearest:
+ * o raster continua na CPU, dentro do core wasm — nenhum caminho daqui
+ * desenha o jogo na GPU.
  *
  * Emulação: num Web Worker com SharedArrayBuffer quando a página está
  * crossOriginIsolated (COOP/COEP — ver serve.py); sem isso, fallback
@@ -58,7 +64,8 @@ const $ = (id) => document.getElementById(id);
 const els = {
   stage: $('stage'), overlay: $('overlay'), dropzone: $('dropzone'),
   dragVeil: $('drag-veil'), status: $('status'), coreStatus: $('core-status'),
-  canvasGpu: $('canvas-gpu'), canvasCpu: $('canvas-cpu'),
+  canvasWebgpu: $('canvas-webgpu'), canvasWebgl2: $('canvas-webgl2'),
+  canvasWebgl1: $('canvas-webgl1'), canvasCanvas2d: $('canvas-canvas2d'),
   fileGame: $('file-game'), fileBios: $('file-bios'), selSystem: $('sel-system'),
   btnRender: $('btn-render'), btnAspect: $('btn-aspect'), btnPause: $('btn-pause'),
   panel: $('panel'), touch: $('touch'),
@@ -68,7 +75,9 @@ const els = {
 };
 
 const state = {
-  mode: 'gpu',            // 'gpu' (WebGPU compute) | 'cpu' (Canvas2D) — F9
+  presentMode: 'auto',    // 'auto' | id do caminho fixado no F9
+  activePresenterId: 'canvas2d', // caminho apresentando agora
+  autoPresenterId: null,  // escolha automática (capacidade+ms)
   stretch: false,         // false=original (proporção), true=esticado — F10
   paused: false,
   gameName: null,
@@ -76,15 +85,37 @@ const state = {
   coreKind: 'nenhum',     // 'wasm' | 'demo' | 'nenhum' | 'erro'
   threadMode: 'single',   // 'worker' | 'single'
   audioMode: 'mudo',      // 'worklet-sab' | 'worklet-chunks' | 'buffer' | 'mudo'
-  fbW: 0, fbH: 0,
-  emuMs: 0, renderMs: 0, apresMs: 0, fps: 0,
+  fbW: 0, fbH: 0, lastFrameFb: null, // p/ repintar no F9/F10 pausado
+  emuMs: 0, renderMs: 0, apresMs: 0, apresKind: '', fps: 0,
   lastFrameSeq: -1,
   lastPresentAt: 0,
   biosPickSystem: null
 };
 
 function setStatus(text) { els.status.textContent = text; }
-function fmtMs(v) { return v.toFixed(2).padStart(6, ' '); }
+function fmtMs(v) { return v.toFixed(2).replace('.', ',').padStart(6, ' '); }
+
+/* Seleção de apresentação (presenter-selection.js, carregado antes
+   deste módulo). Se o arquivo faltar no pacote, a casca não quebra:
+   cai no Canvas2D declarado, em vez de tela morta. */
+const PS = window.PresenterSelection || {
+  PRESENTERS: [{ id: 'canvas2d', label: 'Canvas2D', gpu: false }],
+  label: (id) => String(id),
+  median: () => null,
+  choosePresenter: (cs) => {
+    const ok = (cs || []).find((c) => c && c.supported);
+    return ok ? { id: ok.id, label: ok.id, basis: 'capacidade' } : null;
+  },
+  nextPresentMode: (mode) => mode || 'auto',
+  viewportRect: (srcW, srcH, dstW, dstH, stretch) => stretch
+    ? { x: 0, y: 0, w: dstW, h: dstH }
+    : (() => { const s = Math.min(dstW / srcW, dstH / srcH);
+        const w = Math.max(1, Math.round(srcW * s));
+        const h = Math.max(1, Math.round(srcH * s));
+        return { x: Math.floor((dstW - w) / 2), y: Math.floor((dstH - h) / 2), w, h }; })(),
+  formatMs: (ms) => (typeof ms === 'number' && isFinite(ms))
+    ? ms.toFixed(2).replace('.', ',') : '—'
+};
 function ema(prev, next, alpha) { return prev === 0 ? next : prev + (next - prev) * alpha; }
 
 /* ================================================================== */
@@ -227,14 +258,35 @@ function pollGamepad() {
 function currentButtons() { return inputState.kb | inputState.touch | inputState.pad; }
 
 /* ================================================================== */
-/* Apresentação GPU: WebGPU compute.                                   */
-/* Upload do framebuffer p/ storage buffer -> compute shader escala    */
-/* nearest (original com letterbox, ou esticado) p/ textura -> blit.   */
+/* Apresentação em cadeia: WebGPU -> WebGL2 -> WebGL1 -> Canvas2D.    */
+/*                                                                    */
+/* Todos os caminhos fazem a mesma coisa: upload do framebuffer       */
+/* RGBA8888 já desenhado pelo core (raster na CPU wasm, declarado) +  */
+/* escala nearest p/ o retângulo de destino (original com letterbox   */
+/* ou esticado, PS.viewportRect) + apresentação. Um canvas por        */
+/* caminho, porque um canvas só aceita um tipo de contexto.           */
+/*                                                                    */
+/* Contrato de cada apresentador:                                     */
+/*   init()        cria contexto/shaders ou lança erro em pt-BR       */
+/*   present(fb,w,h,stretch,dst?) -> {ms, kind}                       */
+/*                   ms = o que dá p/ medir sem sincronizar (ver kind)*/
+/*   syncForBench() espera o trabalho terminar (só na bancada)        */
 /* ================================================================== */
+function presentationDstSize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  return {
+    w: Math.max(1, Math.round(els.stage.clientWidth * dpr)),
+    h: Math.max(1, Math.round(els.stage.clientHeight * dpr))
+  };
+}
+
+/* ---------------- WebGPU: compute escala nearest ------------------ */
+/* Upload p/ storage buffer -> compute shader escala nearest p/        */
+/* textura -> blit por textureLoad (texel exato, sem sampler).         */
 const WGSL = /* wgsl */`
 struct Params {
   srcW: u32, srcH: u32, dstW: u32, dstH: u32,
-  stretch: u32, _pad0: u32, _pad1: u32, _pad2: u32,
+  rectX: u32, rectY: u32, rectW: u32, rectH: u32,
 };
 @group(0) @binding(0) var<storage, read> fb: array<u32>;
 @group(0) @binding(1) var outTex: texture_storage_2d<rgba8unorm, write>;
@@ -245,26 +297,14 @@ fn csMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let x = gid.x;
   let y = gid.y;
   if (x >= params.dstW || y >= params.dstH) { return; }
-  var scaleX = f32(params.dstW) / f32(params.srcW);
-  var scaleY = f32(params.dstH) / f32(params.srcH);
-  if (params.stretch == 0u) {
-    let s = min(scaleX, scaleY);
-    scaleX = s;
-    scaleY = s;
-  }
-  let drawnW = f32(params.srcW) * scaleX;
-  let drawnH = f32(params.srcH) * scaleY;
-  let offX = (f32(params.dstW) - drawnW) * 0.5;
-  let offY = (f32(params.dstH) - drawnH) * 0.5;
-  let fx = f32(x) + 0.5 - offX;
-  let fy = f32(y) + 0.5 - offY;
-  if (fx < 0.0 || fy < 0.0 || fx >= drawnW || fy >= drawnH) {
+  if (x < params.rectX || y < params.rectY ||
+      x >= params.rectX + params.rectW || y >= params.rectY + params.rectH) {
     textureStore(outTex, vec2<i32>(i32(x), i32(y)), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     return;
   }
-  // nearest de verdade: floor, sem filtrar (pixel perfeito)
-  let sx = min(u32(fx / scaleX), params.srcW - 1u);
-  let sy = min(u32(fy / scaleY), params.srcH - 1u);
+  // nearest de verdade: divisão inteira (floor), sem filtrar
+  let sx = ((x - params.rectX) * params.srcW) / params.rectW;
+  let sy = ((y - params.rectY) * params.srcH) / params.rectH;
   let packed = fb[sy * params.srcW + sx]; // RGBA8888 little-endian: R nos bits baixos
   let r = f32(packed & 0xffu) / 255.0;
   let g = f32((packed >> 8u) & 0xffu) / 255.0;
@@ -288,8 +328,10 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 }
 `;
 
-const gpuPresenter = {
-  ok: false, device: null, context: null, format: null,
+const webgpuPresenter = {
+  id: 'webgpu', label: 'WebGPU compute', canvas: els.canvasWebgpu,
+  ok: false, reason: 'não testado', benchMs: null, lost: false,
+  device: null, context: null, format: null,
   fbBuffer: null, uniformBuffer: null,
   computePipeline: null, blitPipeline: null,
   outTexture: null, outW: 0, outH: 0,
@@ -299,18 +341,28 @@ const gpuPresenter = {
 
   async init() {
     if (!navigator.gpu) throw new Error('navigator.gpu ausente neste navegador');
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('sem adaptador WebGPU');
     const wantTimestamp = adapter.features && adapter.features.has('timestamp-query');
     this.device = await adapter.requestDevice({
       requiredFeatures: wantTimestamp ? ['timestamp-query'] : []
     });
-    this.context = els.canvasGpu.getContext('webgpu');
+    this.device.lost.then((info) => {
+      this.lost = true;
+      if (this.ok) handlePresenterLost(this.id,
+        'dispositivo WebGPU perdido' + (info && info.message ? ' (' + info.message + ')' : ''));
+    });
+    this.context = this.canvas.getContext('webgpu');
     if (!this.context) throw new Error('canvas sem contexto webgpu');
     this.format = navigator.gpu.getPreferredCanvasFormat();
     this.context.configure({ device: this.device, format: this.format, alphaMode: 'opaque' });
 
     const module = this.device.createShaderModule({ code: WGSL });
+    if (module.getCompilationInfo) {
+      const info = await module.getCompilationInfo();
+      const errors = info.messages.filter((m) => m.type === 'error');
+      if (errors.length) throw new Error('shader WGSL não compilou: ' + errors[0].message);
+    }
     this.fbBuffer = this.device.createBuffer({
       size: MAX_W * MAX_H * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
@@ -339,7 +391,6 @@ const gpuPresenter = {
         });
       } catch (e) { this.querySet = null; }
     }
-    this.ok = true;
   },
 
   ensureOutTexture(w, h) {
@@ -366,21 +417,22 @@ const gpuPresenter = {
 
   /* fbBytes: Uint8Array RGBA8888 (staging comum, não SAB — writeBuffer
      não aceita view sobre SharedArrayBuffer em todos os navegadores).
-     Retorna ms de apresentação (GPU via timestamp se houver, senão o
-     tempo de CPU de upload+submit, declarado no README). */
-  present(fbBytes, w, h, stretch) {
+     ms: tempo de GPU do compute via timestamp-query quando há (quadro
+     anterior, só o compute); senão tempo de CPU de upload+submit, que
+     é um piso — a GPU é assíncrona. O overlay nomeia qual é. */
+  present(fbBytes, w, h, stretch, dstOverride) {
+    if (this.lost) throw new Error('dispositivo WebGPU perdido');
     const t0 = performance.now();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const dstW = Math.max(1, Math.round(els.canvasGpu.clientWidth * dpr));
-    const dstH = Math.max(1, Math.round(els.canvasGpu.clientHeight * dpr));
-    if (els.canvasGpu.width !== dstW || els.canvasGpu.height !== dstH) {
-      els.canvasGpu.width = dstW;
-      els.canvasGpu.height = dstH;
+    const dst = dstOverride || presentationDstSize();
+    if (this.canvas.width !== dst.w || this.canvas.height !== dst.h) {
+      this.canvas.width = dst.w;
+      this.canvas.height = dst.h;
     }
-    this.ensureOutTexture(dstW, dstH);
+    const rect = PS.viewportRect(w, h, dst.w, dst.h, stretch);
+    this.ensureOutTexture(dst.w, dst.h);
     this.device.queue.writeBuffer(this.fbBuffer, 0, fbBytes, 0, w * h * 4);
     this.device.queue.writeBuffer(this.uniformBuffer, 0,
-      new Uint32Array([w, h, dstW, dstH, stretch ? 1 : 0, 0, 0, 0]));
+      new Uint32Array([w, h, dst.w, dst.h, rect.x, rect.y, rect.w, rect.h]));
 
     const encoder = this.device.createCommandEncoder();
     const useQuery = this.querySet && !this.queryBusy;
@@ -389,7 +441,7 @@ const gpuPresenter = {
     } : undefined);
     pass.setPipeline(this.computePipeline);
     pass.setBindGroup(0, this.computeBindGroup);
-    pass.dispatchWorkgroups(Math.ceil(dstW / 8), Math.ceil(dstH / 8));
+    pass.dispatchWorkgroups(Math.ceil(dst.w / 8), Math.ceil(dst.h / 8));
     pass.end();
     const renderPass = encoder.beginRenderPass({
       colorAttachments: [{
@@ -416,61 +468,441 @@ const gpuPresenter = {
         this.queryBusy = false;
       }).catch(() => { this.queryBusy = false; this.querySet = null; });
     }
-    const cpuMs = performance.now() - t0;
-    return this.gpuMs > 0 ? Math.max(this.gpuMs, 0.01) : cpuMs;
-  }
+    if (this.gpuMs > 0) return { ms: Math.max(this.gpuMs, 0.01), kind: 'compute GPU' };
+    return { ms: performance.now() - t0, kind: 'upload+submit CPU' };
+  },
+
+  async syncForBench() { await this.device.queue.onSubmittedWorkDone(); }
 };
 
-/* ================================================================== */
-/* Apresentação CPU: Canvas2D, nearest (imageSmoothing desligado).    */
-/* É o modo CPU do F9 e o fallback quando não há WebGPU.              */
-/* ================================================================== */
-const cpuPresenter = {
-  ctx: els.canvasCpu.getContext('2d'),
-  off: document.createElement('canvas'),
-  present(fbBytes, w, h, stretch) {
+/* ---------------- WebGL2 / WebGL1: textura + nearest -------------- */
+/* Upload p/ textura RGBA (texSubImage2D) e fragment shader mapeando   */
+/* cada pixel de destino p/ o texel exato: WebGL2 usa texelFetch       */
+/* (inteiro, sem sampler); WebGL1 usa texture2D no centro do texel     */
+/* com filtro NEAREST e CLAMP_TO_EDGE (NPOT ok sem mipmap).            */
+const GL_VERTEX_2 = `#version 300 es
+layout(location = 0) in vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+`;
+const GL_FRAGMENT_2 = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uTex;
+uniform ivec2 uSrc;
+uniform ivec2 uDst;
+uniform ivec4 uRect; // x, y, w, h a partir do canto superior esquerdo
+out vec4 outColor;
+void main() {
+  ivec2 p = ivec2(int(gl_FragCoord.x), uDst.y - 1 - int(gl_FragCoord.y));
+  if (p.x < uRect.x || p.y < uRect.y ||
+      p.x >= uRect.x + uRect.z || p.y >= uRect.y + uRect.w) {
+    outColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+  ivec2 q = p - uRect.xy;
+  ivec2 s = ivec2((q.x * uSrc.x) / uRect.z, (q.y * uSrc.y) / uRect.w);
+  outColor = vec4(texelFetch(uTex, s, 0).rgb, 1.0);
+}
+`;
+const GL_VERTEX_1 = `
+attribute vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+`;
+const GL_FRAGMENT_1 = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uTex;
+uniform vec2 uSrc;
+uniform vec2 uDst;
+uniform vec4 uRect; // x, y, w, h a partir do canto superior esquerdo
+void main() {
+  vec2 p = vec2(floor(gl_FragCoord.x), uDst.y - 1.0 - floor(gl_FragCoord.y));
+  if (p.x < uRect.x || p.y < uRect.y ||
+      p.x >= uRect.x + uRect.z || p.y >= uRect.y + uRect.w) {
+    gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+  vec2 q = p - uRect.xy;
+  vec2 s = min(floor(q * uSrc / uRect.zw), uSrc - 1.0);
+  gl_FragColor = vec4(texture2D(uTex, (s + 0.5) / uSrc).rgb, 1.0);
+}
+`;
+
+function makeWebGLPresenter(version, canvas) {
+  const id = version === 2 ? 'webgl2' : 'webgl1';
+  return {
+    id, label: PS.label(id), canvas,
+    ok: false, reason: 'não testado', benchMs: null,
+    gl: null, program: null, texture: null, texW: 0, texH: 0,
+    maxTextureSize: 0, uniforms: null, checkedOnce: false,
+
+    init() {
+      const attrs = {
+        alpha: false, antialias: false, depth: false, stencil: false,
+        preserveDrawingBuffer: false, powerPreference: 'high-performance',
+        failIfMajorPerformanceCaveat: false // quem decide é a bancada de ms
+      };
+      let gl = null;
+      if (version === 2) {
+        gl = canvas.getContext('webgl2', attrs);
+      } else {
+        gl = canvas.getContext('webgl', attrs) ||
+             canvas.getContext('experimental-webgl', attrs);
+      }
+      if (!gl) throw new Error('contexto ' + this.label + ' não criado (sem suporte ou driver recusou)');
+      this.gl = gl;
+      canvas.addEventListener('webglcontextlost', () => {
+        if (this.ok) handlePresenterLost(this.id, 'contexto ' + this.label + ' perdido');
+      });
+      this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0;
+      if (this.maxTextureSize < 320) {
+        throw new Error(this.label + ' com textura máxima de ' + this.maxTextureSize + 'px (pequena demais)');
+      }
+
+      const compile = (type, source) => {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          const log = gl.getShaderInfoLog(shader) || 'sem log';
+          gl.deleteShader(shader);
+          throw new Error('shader ' + this.label + ' não compilou: ' + log);
+        }
+        return shader;
+      };
+      const program = gl.createProgram();
+      gl.attachShader(program, compile(gl.VERTEX_SHADER,
+        version === 2 ? GL_VERTEX_2 : GL_VERTEX_1));
+      gl.attachShader(program, compile(gl.FRAGMENT_SHADER,
+        version === 2 ? GL_FRAGMENT_2 : GL_FRAGMENT_1));
+      if (version === 1) gl.bindAttribLocation(program, 0, 'aPos');
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error('programa ' + this.label + ' não ligou: ' +
+          (gl.getProgramInfoLog(program) || 'sem log'));
+      }
+      this.program = program;
+      this.uniforms = {
+        tex: gl.getUniformLocation(program, 'uTex'),
+        src: gl.getUniformLocation(program, 'uSrc'),
+        dst: gl.getUniformLocation(program, 'uDst'),
+        rect: gl.getUniformLocation(program, 'uRect')
+      };
+
+      // triângulo de tela cheia, montado uma vez
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      if (version === 2) {
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      } else {
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      }
+
+      this.texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.DEPTH_TEST);
+    },
+
+    /* ms: tempo de CPU de upload (texSubImage2D) + draw call. A GPU
+       termina assíncrona; o ms comparável entre caminhos é o da
+       bancada (com gl.finish), nomeado no overlay. */
+    present(fbBytes, w, h, stretch, dstOverride) {
+      const gl = this.gl;
+      if (gl.isContextLost()) throw new Error('contexto ' + this.label + ' perdido');
+      const t0 = performance.now();
+      if (w > this.maxTextureSize || h > this.maxTextureSize) {
+        throw new Error('framebuffer ' + w + 'x' + h + ' maior que a textura máxima ' +
+          this.label + ' (' + this.maxTextureSize + 'px)');
+      }
+      const dst = dstOverride || presentationDstSize();
+      if (this.canvas.width !== dst.w || this.canvas.height !== dst.h) {
+        this.canvas.width = dst.w;
+        this.canvas.height = dst.h;
+      }
+      const rect = PS.viewportRect(w, h, dst.w, dst.h, stretch);
+      gl.viewport(0, 0, dst.w, dst.h);
+      gl.useProgram(this.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      const pixels = fbBytes.subarray(0, w * h * 4);
+      if (this.texW !== w || this.texH !== h) {
+        gl.texImage2D(gl.TEXTURE_2D, 0,
+          version === 2 ? gl.RGBA8 : gl.RGBA, w, h, 0,
+          gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        this.texW = w; this.texH = h;
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h,
+          gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      }
+      gl.uniform1i(this.uniforms.tex, 0);
+      if (version === 2) {
+        gl.uniform2i(this.uniforms.src, w, h);
+        gl.uniform2i(this.uniforms.dst, dst.w, dst.h);
+        gl.uniform4i(this.uniforms.rect, rect.x, rect.y, rect.w, rect.h);
+      } else {
+        gl.uniform2f(this.uniforms.src, w, h);
+        gl.uniform2f(this.uniforms.dst, dst.w, dst.h);
+        gl.uniform4f(this.uniforms.rect, rect.x, rect.y, rect.w, rect.h);
+      }
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      if (!this.checkedOnce) {
+        this.checkedOnce = true;
+        const err = gl.getError();
+        if (err !== gl.NO_ERROR) {
+          throw new Error(this.label + ' retornou erro GL 0x' + err.toString(16) +
+            ' no primeiro quadro');
+        }
+      }
+      return { ms: performance.now() - t0, kind: 'upload+submit CPU' };
+    },
+
+    async syncForBench() { this.gl.finish(); }
+  };
+}
+const webgl2Presenter = makeWebGLPresenter(2, els.canvasWebgl2);
+const webgl1Presenter = makeWebGLPresenter(1, els.canvasWebgl1);
+
+/* ---------------- Canvas2D: último degrau ------------------------- */
+/* Nearest com imageSmoothing desligado. É o fallback quando nenhum   */
+/* caminho GPU existe (ou quando todos medem muito pior na bancada).  */
+const canvas2dPresenter = {
+  id: 'canvas2d', label: 'Canvas2D', canvas: els.canvasCanvas2d,
+  ok: false, reason: 'não testado', benchMs: null,
+  ctx: null, off: null,
+  init() {
+    this.ctx = this.canvas.getContext('2d');
+    if (!this.ctx) throw new Error('canvas sem contexto 2d');
+    this.off = document.createElement('canvas');
+    this.canvas.addEventListener('contextlost', () => {
+      if (this.ok) handlePresenterLost(this.id, 'contexto Canvas2D perdido');
+    });
+  },
+  present(fbBytes, w, h, stretch, dstOverride) {
+    if (this.ctx.isContextLost && this.ctx.isContextLost()) {
+      throw new Error('contexto Canvas2D perdido');
+    }
     const t0 = performance.now();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const dstW = Math.max(1, Math.round(els.canvasCpu.clientWidth * dpr));
-    const dstH = Math.max(1, Math.round(els.canvasCpu.clientHeight * dpr));
-    if (els.canvasCpu.width !== dstW || els.canvasCpu.height !== dstH) {
-      els.canvasCpu.width = dstW;
-      els.canvasCpu.height = dstH;
+    const dst = dstOverride || presentationDstSize();
+    if (this.canvas.width !== dst.w || this.canvas.height !== dst.h) {
+      this.canvas.width = dst.w;
+      this.canvas.height = dst.h;
     }
     if (this.off.width !== w || this.off.height !== h) {
       this.off.width = w;
       this.off.height = h;
     }
     const offCtx = this.off.getContext('2d');
-    offCtx.putImageData(new ImageData(new Uint8ClampedArray(fbBytes.buffer, fbBytes.byteOffset, w * h * 4), w, h), 0, 0);
+    offCtx.putImageData(new ImageData(
+      new Uint8ClampedArray(fbBytes.buffer, fbBytes.byteOffset, w * h * 4), w, h), 0, 0);
     const ctx = this.ctx;
     ctx.imageSmoothingEnabled = false;
     ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, dstW, dstH);
-    let dw = dstW, dh = dstH;
-    if (!stretch) {
-      const s = Math.min(dstW / w, dstH / h);
-      dw = Math.floor(w * s);
-      dh = Math.floor(h * s);
-    }
-    ctx.drawImage(this.off, Math.floor((dstW - dw) / 2), Math.floor((dstH - dh) / 2), dw, dh);
-    return performance.now() - t0;
-  }
+    ctx.fillRect(0, 0, dst.w, dst.h);
+    const rect = PS.viewportRect(w, h, dst.w, dst.h, stretch);
+    ctx.drawImage(this.off, rect.x, rect.y, rect.w, rect.h);
+    return { ms: performance.now() - t0, kind: 'CPU' };
+  },
+  /* Só na bancada: ler 1 pixel força a rasterização a terminar,
+     p/ o ms ser comparável ao finish/onSubmittedWorkDone dos GPU.
+     No quadro normal isso NÃO roda (seria um stall por quadro). */
+  async syncForBench() { this.ctx.getImageData(0, 0, 1, 1); }
 };
 
-function presentFrame(fbBytes, w, h) {
-  if (state.mode === 'gpu' && gpuPresenter.ok) {
-    return gpuPresenter.present(fbBytes, w, h, state.stretch);
+const presenters = {
+  webgpu: webgpuPresenter,
+  webgl2: webgl2Presenter,
+  webgl1: webgl1Presenter,
+  canvas2d: canvas2dPresenter
+};
+function supportedPresenterIds() {
+  return PS.PRESENTERS.map((p) => p.id)
+    .filter((id) => presenters[id] && presenters[id].ok);
+}
+function presenterCandidates() {
+  return PS.PRESENTERS.map((p) => ({
+    id: p.id,
+    supported: !!(presenters[p.id] && presenters[p.id].ok),
+    benchMs: presenters[p.id] ? presenters[p.id].benchMs : null,
+    reason: presenters[p.id] ? presenters[p.id].reason : 'ausente'
+  }));
+}
+function activePresenter() { return presenters[state.activePresenterId]; }
+
+/* Bancada curta de apresentação: quadro sintético 320x240 (padrão
+   gerado aqui, nenhum jogo/BIOS), esticado no tamanho real do palco
+   (teto 1600x900), aquecimento + mediana de até 9 amostras de
+   present+sincronização. Não inclui vsync nem compositor — é o
+   custo de upload+escala até terminar, comparável entre caminhos.
+   Amostra muito lenta encerra a bancada daquele caminho cedo, p/
+   não travar a abertura num caminho de software. */
+async function benchmarkPresenter(p) {
+  const W = 320, H = 240;
+  const fb = new Uint8Array(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = (y * W + x) * 4;
+    const checker = ((x >> 4) + (y >> 4)) & 1;
+    fb[i] = checker ? 255 : 32;
+    fb[i + 1] = (x * 255 / W) | 0;
+    fb[i + 2] = (y * 255 / H) | 0;
+    fb[i + 3] = 255;
   }
-  return cpuPresenter.present(fbBytes, w, h, state.stretch);
+  const stage = presentationDstSize();
+  const dst = { w: Math.min(stage.w, 1600), h: Math.min(stage.h, 900) };
+  for (let i = 0; i < 2; i++) { // aquecimento (compila/aloca)
+    p.present(fb, W, H, true, dst); // esticado: pior caso de escala
+    await p.syncForBench();
+  }
+  const samples = [];
+  for (let i = 0; i < 9; i++) {
+    const t0 = performance.now();
+    p.present(fb, W, H, true, dst); // esticado: pior caso de escala
+    await p.syncForBench();
+    const dt = performance.now() - t0;
+    samples.push(dt);
+    if (dt > 80) break;
+  }
+  p.benchMs = PS.median(samples);
+  return p.benchMs;
 }
-function applyRenderMode() {
-  const gpuActive = state.mode === 'gpu' && gpuPresenter.ok;
-  els.canvasGpu.hidden = !gpuActive;
-  els.canvasCpu.hidden = gpuActive;
-  els.btnRender.textContent = 'F9 · ' + (gpuActive ? 'GPU' : 'CPU') +
-    (state.mode === 'gpu' && !gpuPresenter.ok ? ' (sem WebGPU)' : '');
+
+/* Testa a cadeia inteira (capacidade), mede cada caminho suportado
+   (ms) e escolhe o automático. Contextos dos caminhos não escolhidos
+   ficam vivos p/ o F9 trocar na hora — são 4 canvas pequenos; o
+   custo é declarado no README. */
+async function initPresenters() {
+  for (const meta of PS.PRESENTERS) {
+    const p = presenters[meta.id];
+    if (!p) continue;
+    try {
+      await p.init();
+      p.ok = true;
+      p.reason = '';
+    } catch (e) {
+      p.ok = false;
+      p.reason = e && e.message ? e.message : String(e);
+    }
+  }
+  for (const meta of PS.PRESENTERS) {
+    const p = presenters[meta.id];
+    if (!p || !p.ok) continue;
+    try {
+      await benchmarkPresenter(p);
+    } catch (e) {
+      p.ok = false;
+      p.benchMs = null;
+      p.reason = 'bancada falhou: ' + (e && e.message ? e.message : e);
+    }
+  }
+  const choice = PS.choosePresenter(presenterCandidates());
+  state.autoPresenterId = choice ? choice.id : 'canvas2d';
+  state.activePresenterId = state.autoPresenterId;
+  state.presentMode = 'auto';
+  applyPresentation();
+  return choice;
 }
+
+function presentationSummary() {
+  return PS.PRESENTERS.map((meta) => {
+    const p = presenters[meta.id];
+    if (!p) return meta.label + ' ausente';
+    if (!p.ok) return meta.label + ' ✗ (' + p.reason + ')';
+    return meta.label + ' ✓' + (p.benchMs !== null && p.benchMs !== undefined
+      ? ' ' + PS.formatMs(p.benchMs) + ' ms' : '');
+  }).join(' → ');
+}
+
+function applyPresentation() {
+  for (const meta of PS.PRESENTERS) {
+    const p = presenters[meta.id];
+    if (p && p.canvas) p.canvas.hidden = meta.id !== state.activePresenterId;
+  }
+  const p = activePresenter();
+  els.btnRender.textContent = 'F9 · ' + (p && p.ok ? p.label : 'nenhum caminho') +
+    (state.presentMode === 'auto' ? ' (auto)' : ' (manual)');
+  els.btnRender.title = 'F9 — cicla apresentação: automático → ' +
+    supportedPresenterIds().map((id) => PS.label(id)).join(' → ') +
+    ' (só os suportados neste aparelho)';
+}
+
+let presentDepth = 0; // >0 dentro de presentFrame (evita repintar recursivo)
+
+/* Caminho morreu (contexto/dispositivo perdido ou erro ao
+   apresentar): marca fora da cadeia, reescolhe o automático entre
+   os restantes e avisa. Se era manual no F9, volta p/ automático. */
+function handlePresenterLost(id, reason) {
+  const p = presenters[id];
+  if (!p || !p.ok) return;
+  p.ok = false;
+  p.reason = reason;
+  const wasActive = state.activePresenterId === id;
+  const choice = PS.choosePresenter(presenterCandidates());
+  state.autoPresenterId = choice ? choice.id : null;
+  if (wasActive || state.presentMode === id) {
+    state.presentMode = 'auto';
+    if (choice) state.activePresenterId = choice.id;
+  }
+  applyPresentation();
+  if (wasActive && presentDepth === 0) repaintLastFrame();
+  setStatus(PS.label(id) + ' indisponível (' + reason + ') — apresentação agora: ' +
+    (choice ? PS.label(state.activePresenterId) + ' (automático)' : 'nenhum caminho'));
+}
+
+/* Apresenta um quadro; se o caminho ativo falhar, desce a cadeia e
+   tenta o mesmo quadro no próximo, em vez de congelar a tela. */
+function presentFrame(fbBytes, w, h) {
+  presentDepth++;
+  try {
+    return presentFrameInner(fbBytes, w, h);
+  } finally {
+    presentDepth--;
+  }
+}
+function presentFrameInner(fbBytes, w, h) {
+  for (let attempt = 0; attempt < PS.PRESENTERS.length; attempt++) {
+    const p = activePresenter();
+    if (!p || !p.ok) {
+      const choice = PS.choosePresenter(presenterCandidates());
+      if (!choice) break;
+      state.activePresenterId = choice.id;
+      state.presentMode = 'auto';
+      applyPresentation();
+      continue;
+    }
+    try {
+      return p.present(fbBytes, w, h, state.stretch);
+    } catch (e) {
+      handlePresenterLost(p.id, e && e.message ? e.message : String(e));
+    }
+  }
+  return { ms: 0, kind: 'sem caminho' };
+}
+
+/* Repinta o último quadro no caminho/proporção novos — sem isso,
+   trocar no F9/F10 com o jogo pausado mostraria canvas em branco
+   (preserveDrawingBuffer desligado) até o próximo quadro. */
+function repaintLastFrame() {
+  if (state.lastFrameFb && state.fbW > 0 && state.fbH > 0) {
+    presentFrame(state.lastFrameFb, state.fbW, state.fbH);
+  }
+}
+
 
 /* ================================================================== */
 /* Áudio: AudioWorklet (SAB ou chunks) com fallback p/ agendamento     */
@@ -599,6 +1031,8 @@ async function loadWasmCoreHere(system, wasmUrls, host) {
   let lastErr = null;
   for (const url of wasmUrls) {
     try {
+      const resp = await fetch(url);
+      if (!resp.ok) { lastErr = new Error(url + ' -> HTTP ' + resp.status); continue; }
       const { instance } = await WebAssembly.instantiate(await fetchWasmBytes(url), imports);
       return makeWasmCoreHere(instance, system, host);
     } catch (e) { lastErr = e; }
@@ -1121,7 +1555,12 @@ function updateOverlay(now) {
   if (now - overlayAt < 250) return;
   overlayAt = now;
   const total = state.emuMs + state.renderMs + state.apresMs;
-  const mode = state.mode === 'gpu' && gpuPresenter.ok ? 'GPU (WebGPU compute)' : 'CPU (Canvas2D)';
+  const p = activePresenter();
+  const path = p && p.ok
+    ? p.label + ' · ' + (state.presentMode === 'auto' ? 'automático' : 'manual F9') +
+      (p.benchMs !== null && p.benchMs !== undefined
+        ? ' (bancada ' + PS.formatMs(p.benchMs) + ' ms)' : '')
+    : 'sem caminho de apresentação';
   const thread = state.threadMode === 'worker'
     ? 'worker+SAB (crossOriginIsolated)'
     : 'SINGLE-THREAD (sem COOP/COEP)';
@@ -1129,12 +1568,14 @@ function updateOverlay(now) {
     : state.coreKind === 'demo' ? 'DEMO sem core wasm'
     : state.coreKind;
   els.overlay.textContent =
-    mode + ' · ' + (state.stretch ? 'esticado' : 'original') + ' nearest' +
+    path + ' · ' + (state.stretch ? 'esticado' : 'original') + ' nearest' +
     (state.paused ? ' · PAUSADO' : '') + '\n' +
     'emu ' + fmtMs(state.emuMs) + ' + render ' + fmtMs(state.renderMs) +
-    ' + apres ' + fmtMs(state.apresMs) + ' = ' + fmtMs(total) + ' ms\n' +
-    state.fps.toFixed(1) + ' fps · ' + (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
-    ' · ' + core + '\n' +
+    ' + apres ' + fmtMs(state.apresMs) + ' = ' + fmtMs(total) + ' ms' +
+    (state.apresKind ? ' (apres: ' + state.apresKind + ')' : '') + '\n' +
+    state.fps.toFixed(1).replace('.', ',') + ' fps · ' +
+    (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
+    ' · ' + core + ' · raster CPU wasm\n' +
     thread + ' · áudio ' + state.audioMode +
     (audio.underruns ? ' (underrun ' + audio.underruns + '/s)' : '');
 }
@@ -1158,9 +1599,11 @@ function mainLoop(now) {
     const apres = presentFrame(frame.fb, frame.w, frame.h);
     state.fbW = frame.w;
     state.fbH = frame.h;
+    state.lastFrameFb = frame.fb;
     state.emuMs = ema(state.emuMs, frame.emuUs / 1000, 0.12);
     state.renderMs = ema(state.renderMs, frame.renderUs / 1000, 0.12);
-    state.apresMs = ema(state.apresMs, apres, 0.12);
+    state.apresMs = ema(state.apresMs, apres.ms, 0.12);
+    state.apresKind = apres.kind;
     if (state.lastPresentAt > 0) {
       const inst = 1000 / Math.max(1, now - state.lastPresentAt);
       state.fps = ema(state.fps, Math.min(inst, 240), 0.08);
@@ -1173,20 +1616,32 @@ function mainLoop(now) {
 /* ================================================================== */
 /* UI: F9/F10/F11, arrastar, clicar, BIOS, toque                      */
 /* ================================================================== */
+/* F9 cicla: automático -> cada caminho suportado, na ordem da
+   cadeia (WebGPU -> WebGL2 -> WebGL1 -> Canvas2D) -> automático.
+   Com um caminho só, avisa e não mexe. */
 function toggleRenderMode() {
-  if (state.mode === 'gpu') {
-    state.mode = 'cpu';
-  } else if (gpuPresenter.ok) {
-    state.mode = 'gpu';
-  } else {
-    setStatus('WebGPU indisponível neste navegador — segue em CPU (Canvas2D)');
+  const supported = supportedPresenterIds();
+  if (supported.length <= 1) {
+    setStatus('F9: só há ' + (supported.length
+      ? PS.label(supported[0]) : 'nenhum caminho') +
+      ' de apresentação neste aparelho — nada para alternar');
     return;
   }
-  applyRenderMode();
-  setStatus('renderização: ' + (state.mode === 'gpu' ? 'GPU (WebGPU compute)' : 'CPU (Canvas2D)') + ' [F9]');
+  const next = PS.nextPresentMode(state.presentMode, supported);
+  state.presentMode = next;
+  state.activePresenterId = next === 'auto' ? state.autoPresenterId : next;
+  applyPresentation();
+  repaintLastFrame();
+  const p = activePresenter();
+  setStatus('apresentação: ' + (p ? p.label : '—') +
+    (next === 'auto'
+      ? ' (automático, capacidade+ms de bancada)'
+      : ' (manual; F9 de novo continua o ciclo)') +
+    ' · raster continua CPU wasm [F9]');
 }
 function toggleAspect() {
   state.stretch = !state.stretch;
+  repaintLastFrame();
   els.btnAspect.textContent = 'F10 · ' + (state.stretch ? 'Esticado' : 'Original');
   setStatus('proporção: ' + (state.stretch ? 'esticado' : 'original') + ', nearest [F10]');
 }
@@ -1328,18 +1783,19 @@ async function init() {
     state.threadMode = 'single';
   }
 
-  try {
-    await gpuPresenter.init();
-    state.mode = 'gpu';
-    els.coreStatus.textContent = 'WebGPU ok · thread: ' +
-      (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)') +
-      ' · core: emulator-<sistema>.wasm / emulator.wasm (ausente = demonstração)';
-  } catch (e) {
-    state.mode = 'cpu';
-    els.coreStatus.textContent = 'sem WebGPU (' + e.message + ') — apresentação Canvas2D · thread: ' +
-      (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)');
-  }
-  applyRenderMode();
+  // Cadeia de apresentação: testa WebGPU -> WebGL2 -> WebGL1 ->
+  // Canvas2D, mede o ms de cada suportado e escolhe o automático.
+  const choice = await initPresenters();
+  const summary = presentationSummary();
+  console.log('[apresentação]', summary,
+    '· automático:', choice ? choice.label + ' (' + choice.basis + ')' : 'nenhum');
+  els.coreStatus.textContent = 'apresentação: ' + summary +
+    ' · automático: ' + (choice ? choice.label : 'nenhum caminho') +
+    ' · thread: ' +
+    (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)') +
+    ' · raster CPU wasm · core: emulator-<sistema>.wasm / emulator.wasm (ausente = demonstração)';
+  setStatus('apresentação automática: ' + (choice ? choice.label : 'nenhum caminho') +
+    ' — ' + summary + ' · F9 alterna quando há mais de um caminho');
   requestAnimationFrame(mainLoop);
 }
 

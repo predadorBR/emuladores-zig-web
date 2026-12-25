@@ -1,9 +1,23 @@
+async function fetchWasmBytes(url) {
+  var resp = await fetch(url);
+  if (!resp.ok) throw new Error(url + ' -> HTTP ' + resp.status);
+  if (url.indexOf('.b64') < 0) return resp.arrayBuffer();
+  var bin = atob((await resp.text()).replace(/\s+/g, ''));
+  var gz = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
+  var stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).arrayBuffer();
+}
+
 /* Emuladores Zig — worker de emulação (casca web).
  *
  * Roda o core wasm32-freestanding fora da thread principal e publica cada
  * quadro num SharedArrayBuffer (framebuffer + ring de áudio + cabeçalho),
  * no mesmo espírito dos rings SPSC do desktop. A thread principal (app.js)
- * só apresenta (WebGPU compute / Canvas2D) e coleta entrada.
+ * só apresenta e coleta entrada. O raster é CPU, aqui no core wasm; a
+ * apresentação na thread principal é só upload + escala nearest, na
+ * cadeia WebGPU -> WebGL2 -> WebGL1 -> Canvas2D (seleção automática por
+ * capacidade+ms, F9 cicla) — nenhum caminho desenha o jogo na GPU.
  *
  * Layout do SAB — CONTRATO com app.js e audio-worklet.js, não mudar um lado só:
  *   0        Int32Array cabeçalho[64]:
@@ -155,18 +169,6 @@ function writeAudioRing(samples, frames) {
   }
   audioWrite += frames;
   Atomics.store(header, 5, audioWrite | 0);
-}
-
-
-async function fetchWasmBytes(url) {
-  var resp = await fetch(url);
-  if (!resp.ok) throw new Error(url + ' -> HTTP ' + resp.status);
-  if (url.indexOf('.b64') < 0) return resp.arrayBuffer();
-  var bin = atob((await resp.text()).replace(/\s+/g, ''));
-  var gz = new Uint8Array(bin.length);
-  for (var i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
-  var stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).arrayBuffer();
 }
 
 async function loadWasmCore(systemName, wasmUrls) {
