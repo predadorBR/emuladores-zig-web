@@ -84,7 +84,17 @@ const els = {
   panel: $('panel'), touch: $('touch'),
   consoleList: $('console-list'), gamesGrid: $('games-grid'),
   gamesTitle: $('games-title'), gamesCount: $('games-count'),
-  catalogStatus: $('catalog-status'), catalogSearch: $('catalog-search')
+  catalogStatus: $('catalog-status'), catalogSearch: $('catalog-search'),
+  netplayUrl: $('netplay-url'), netplayRoom: $('netplay-room'),
+  netplayDelayMode: $('netplay-delay-mode'), netplayDelay: $('netplay-delay'),
+  netplayStatus: $('netplay-status'), netplayStats: $('netplay-stats'),
+  netplayName: $('netplay-name'), netplayTurn: $('netplay-turn'),
+  netplayOverlay: $('netplay-overlay'),
+  roomsUrl: $('rooms-url'), roomsList: $('rooms-list'),
+  roomsStatus: $('rooms-status'), netplayPane: $('netplay-pane'),
+  btnNetplayCreate: $('btn-netplay-create'),
+  btnNetplayConnect: $('btn-netplay-connect'),
+  btnNetplayDisconnect: $('btn-netplay-disconnect')
 };
 
 const state = {
@@ -95,6 +105,10 @@ const state = {
   paused: false,
   gameName: null,
   system: null,
+  // Metadados do jogo SNES/NES aberto p/ netplay (nome/sistema/
+  // tamanho/SHA-256; bytes só em memória e só até 50 MiB, p/ o host
+  // enviar temporário ao guest sem jogo). Nunca persistido.
+  gameMeta: null,
   coreKind: 'nenhum',     // 'wasm' | 'demo' | 'nenhum' | 'erro'
   threadMode: 'single',   // 'worker' | 'single'
   audioMode: 'mudo',      // 'worklet-sab' | 'worklet-chunks' | 'buffer' | 'mudo'
@@ -1075,6 +1089,313 @@ const singleHost = {
   }
 };
 
+/* ================================================================== */
+/* Netplay P2P (SNES/NES): sessão na thread principal (WebRTC não     */
+/* existe em worker); no modo worker o core lockstep é remoto via    */
+/* postMessage (np-*), no single-thread é direto. Inputs vão pelo    */
+/* DataChannel; websocket só salas/sinalização.                      */
+/* ================================================================== */
+const npPending = new Map();
+let npSeq = 0;
+function npRequest(type, fields) {
+  return new Promise((resolve, reject) => {
+    const id = ++npSeq;
+    npPending.set(id, { resolve, reject });
+    workerHost.worker.postMessage(Object.assign({ type, id }, fields || {}));
+    setTimeout(() => {
+      if (npPending.delete(id)) reject(new Error('worker não respondeu (' + type + ')'));
+    }, 10000);
+  });
+}
+const netplayUi = {
+  session: null,
+  state: 'idle',
+  stats: null,
+  browser: null,      // RoomBrowser da aba Netplay
+  rooms: [],
+  turnServers() {
+    const raw = els.netplayTurn ? els.netplayTurn.value.trim() : '';
+    if (!raw) return null;
+    // aceita "turn:host:3478" ou "usuario:senha@turn:host:3478"
+    const at = raw.lastIndexOf('@');
+    if (at > 0) {
+      const cred = raw.slice(0, at);
+      const sep = cred.indexOf(':');
+      return { urls: raw.slice(at + 1),
+        username: sep >= 0 ? cred.slice(0, sep) : cred,
+        credential: sep >= 0 ? cred.slice(sep + 1) : '' };
+    }
+    return { urls: raw };
+  },
+  hasLocalNetplayGame() {
+    return !!(state.gameName && ['snes', 'nes'].includes(state.system) &&
+      state.gameMeta);
+  },
+  cfg(extra) {
+    const meta = this.hasLocalNetplayGame() ? state.gameMeta : null;
+    return Object.assign({
+      url: els.netplayUrl.value.trim(),
+      name: els.netplayName ? els.netplayName.value.trim() : '',
+      game: state.gameName || '',
+      system: state.system || '',
+      // Guest sem jogo SNES/NES pode entrar e receber o temporário
+      // do host (até 50 MB); host anuncia meta+SHA-256 daqui.
+      hasLocalGame: !!meta,
+      localGame: meta ? {
+        name: meta.name, system: meta.system, size: meta.size,
+        sha256: meta.sha256, bytes: meta.bytes || null
+      } : null,
+      delayMode: els.netplayDelayMode.value,
+      manualDelay: Math.max(1, Math.min(8, parseInt(els.netplayDelay.value, 10) || 2)),
+      checkFramebuffer: true, // web x web/PC-CPU: pixel também confere
+      turn: this.turnServers()
+    }, extra || {});
+  },
+  onStatus(stateName, text) {
+    this.state = stateName;
+    els.netplayStatus.textContent = text;
+    setStatus(text);
+    const active = ['connecting', 'waiting', 'transferring', 'handshake', 'playing'].includes(stateName);
+    els.btnNetplayCreate.disabled = active;
+    els.btnNetplayConnect.disabled = active;
+    els.btnNetplayDisconnect.disabled = !active;
+    if (!active || stateName === 'playing') this.renderTransfer(null);
+    if (stateName !== 'playing') {
+      if (!active) { this.stats = null; els.netplayStats.textContent = ''; }
+      this.renderOverlay();
+    }
+  },
+  onStats(stats) {
+    this.stats = stats;
+    els.netplayStats.textContent =
+      'sala ' + (stats.room ? stats.room.id : '—') +
+      ' · jogador ' + (stats.player + 1) +
+      ' · ' + (stats.transport === 'p2p' ? 'P2P DataChannel'
+        : stats.transport === 'relay-fallback' ? 'RELAY (fallback: P2P falhou)'
+        : stats.transport || 'conectando') +
+      ' · RTT ' + stats.rttMs + ' ms (jitter ' + stats.jitterMs + ' ms)' +
+      ' · delay ' + stats.delay + ' quadro(s)' +
+      (stats.delayMode === 'auto' ? ' automático' : ' manual') +
+      ' · recomendado ' + stats.recommended +
+      ' · quadros ' + stats.frames +
+      ' · stalls ' + stats.stalls +
+      (stats.buffered ? ' · ajustando delay…' : '') +
+      (stats.transfer ? ' · ' + stats.transfer.text : '') +
+      (stats.desyncFrame >= 0 ? ' · DESYNC no quadro ' + stats.desyncFrame : '');
+    this.renderOverlay();
+  },
+  /* Overlay vertical: Jogador 1 - 6 MS (você) · boa / Jogador 2 … */
+  renderOverlay() {
+    const show = this.stats && ['waiting', 'transferring', 'handshake', 'playing'].includes(this.state);
+    els.netplayOverlay.hidden = !show;
+    if (!show) { els.netplayOverlay.textContent = ''; return; }
+    els.netplayOverlay.textContent = '';
+    for (const line of (this.stats.overlay || [])) {
+      const div = document.createElement('div');
+      div.className = 'np-' + line.cls;
+      div.textContent = line.text;
+      els.netplayOverlay.appendChild(div);
+    }
+  },
+  /* Barra de progresso da transferência temporária (painel +
+     aba de salas): MB, % e velocidade; some fora da transferência. */
+  renderTransfer(progress) {
+    for (const box of document.querySelectorAll('.netplay-transfer')) {
+      box.hidden = !progress;
+      if (!progress) continue;
+      const bar = box.querySelector('progress');
+      const text = box.querySelector('.nt-text');
+      if (bar) { bar.max = 100; bar.value = progress.percent; }
+      if (text) {
+        text.textContent = progress.text +
+          ' — só nesta sessão, nada fica salvo no aparelho';
+      }
+    }
+  },
+  /* Guest recebeu o jogo temporário já conferido (SHA-256): abre
+     SÓ em memória — sem Recentes, sem storage, sem derrubar a
+     sessão — e resolve quando o core já está com o jogo. */
+  async onGameReceived(meta, bytes) {
+    const buffer = bytes.buffer.slice(bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength);
+    await openGameBytes(meta.name, buffer, meta.system, null, {
+      keepNetplay: true, temporary: true, awaitOpened: true,
+      sha256: meta.sha256
+    });
+    if (state.coreKind !== 'wasm') {
+      throw new Error('core wasm não abriu o jogo temporário ' +
+        '(sem core SNES/NES nesta página?)');
+    }
+  },
+  start(cfg) {
+    try {
+      localStorage.setItem('netplay-url', cfg.url);
+      if (cfg.room) localStorage.setItem('netplay-room', cfg.room);
+      localStorage.setItem('netplay-name', cfg.name || '');
+      localStorage.setItem('netplay-turn', els.netplayTurn.value.trim());
+    } catch (e) { /* privado */ }
+    if (!window.Netplay) {
+      this.onStatus('error', 'netplay.js não carregou nesta página');
+      return;
+    }
+    if (this.session) this.session.disconnect(true);
+    const opts = {
+      onStatus: (st, text) => this.onStatus(st, text),
+      onStats: (stats) => this.onStats(stats),
+      onGameTransfer: (progress) => this.renderTransfer(progress),
+      onGameReceived: (meta, bytes) => this.onGameReceived(meta, bytes)
+    };
+    if (state.threadMode === 'worker') {
+      opts.remoteCore = {
+        prepare: () => npRequest('np-prepare'),
+        hello: async (delay, fb) => new Uint8Array(
+          await npRequest('np-hello', { delay, checkFramebuffer: fb })),
+        negotiate: (bytes, delay, fb) => npRequest('np-negotiate',
+          { bytes, delay, checkFramebuffer: fb }),
+        begin: (player, delay, fb) => npRequest('np-begin',
+          { player, delay, checkFramebuffer: fb }),
+        end: () => workerHost.worker.postMessage({ type: 'np-end' }),
+        requestDelay: (frames) => workerHost.worker.postMessage(
+          { type: 'np-delay', frames })
+      };
+      opts.onCorePacket = (bytes) => {
+        const copy = new Uint8Array(bytes);
+        workerHost.worker.postMessage({ type: 'np-in', bytes: copy }, [copy.buffer]);
+      };
+    } else {
+      // Single-thread: core resolvido na hora — guest sem jogo só
+      // ganha core depois de abrir o temporário recebido.
+      opts.coreProvider = () =>
+        (singleHost.core && singleHost.core.netplay) || null;
+      if (cfg.hasLocalGame && !opts.coreProvider()) {
+        this.onStatus('error', 'netplay indisponível: abra um jogo SNES/NES no core wasm primeiro');
+        return;
+      }
+    }
+    this.session = new window.Netplay.NetplaySession(opts);
+    this.session.connect(cfg);
+  },
+  /* Botão Netplay dentro do jogo: cria a sala do jogo atual. */
+  createRoom() {
+    if (!state.gameName || !['snes', 'nes'].includes(state.system)) {
+      this.onStatus('error', 'abra um jogo SNES/NES primeiro — a sala nasce do jogo aberto');
+      els.dropzone.hidden = false;
+      catalog.selected = 'netplay';
+      renderCatalog();
+      return;
+    }
+    els.dropzone.hidden = true;
+    this.start(this.cfg({ create: true, room: els.netplayRoom.value.trim() || undefined }));
+  },
+  joinRoom(roomId) {
+    // Sem jogo (ou com outro jogo): entra igual — se o do host
+    // tiver até 50 MB, recebe temporário P2P; acima, a sessão
+    // bloqueia e pede o mesmo arquivo local pelo SHA-256.
+    if (!this.hasLocalNetplayGame()) {
+      setStatus('entrando sem jogo: se o jogo do host tiver até 50 MB, ' +
+        'ele vem temporário P2P (só nesta sessão); acima disso, ' +
+        'precisa do mesmo arquivo local');
+    }
+    els.dropzone.hidden = true;
+    this.start(this.cfg({ create: false, room: roomId }));
+  },
+  connectByCode() {
+    const code = els.netplayRoom.value.trim();
+    if (!code) { this.createRoom(); return; }
+    // Código digitado: entra se existir; só cria com esse código
+    // quem tem jogo aberto (host sem jogo não existe).
+    this.start(this.cfg({ create: false, room: code,
+      createIfMissing: this.hasLocalNetplayGame() }));
+  },
+  disconnect() {
+    if (this.session) { this.session.disconnect(); this.session = null; }
+    this.renderTransfer(null);
+    // Jogo temporário recebido: meta sai da memória ao desconectar
+    // (o core segue rodando local, mas nada dele fica p/ reenviar).
+    if (state.gameMeta && state.gameMeta.temporary) state.gameMeta = null;
+  },
+  delayChanged() {
+    const cfg = this.cfg();
+    if (this.session) this.session.setDelay(cfg.delayMode, cfg.manualDelay);
+  },
+  /* Aba Netplay: lista de salas ao vivo (igual Recentes/consoles). */
+  openRooms() {
+    if (!window.Netplay) return;
+    const url = (els.roomsUrl.value.trim() || els.netplayUrl.value.trim());
+    els.roomsUrl.value = url;
+    els.netplayUrl.value = url;
+    if (this.browser) this.browser.close();
+    this.browser = new window.Netplay.RoomBrowser({
+      onRooms: (rooms) => { this.rooms = rooms; this.renderRooms(); },
+      onStatus: (st, text) => { els.roomsStatus.textContent = text; }
+    });
+    els.roomsStatus.textContent = 'conectando no servidor de salas…';
+    this.browser.connect(url);
+  },
+  refreshRooms() {
+    if (!this.browser || !this.browser.refresh()) this.openRooms();
+  },
+  renderRooms() {
+    els.roomsStatus.textContent = this.rooms.length
+      ? this.rooms.length + ' sala(s) aberta(s) — atualiza sozinha'
+      : 'nenhuma sala aberta agora — abra um jogo SNES/NES e clique em 🌐 Netplay p/ criar a sua (guest pode entrar sem jogo e receber temporário até 50 MB)';
+    els.roomsList.textContent = '';
+    if (!this.rooms.length) {
+      const div = document.createElement('div');
+      div.className = 'rooms-empty';
+      div.textContent = 'Nenhuma sala no momento.';
+      els.roomsList.appendChild(div);
+      return;
+    }
+    for (const room of this.rooms) {
+      const card = document.createElement('div');
+      card.className = 'room-card';
+      card.setAttribute('role', 'listitem');
+      const main = document.createElement('div');
+      main.className = 'r-main';
+      const game = document.createElement('div');
+      game.className = 'r-game';
+      game.textContent = room.game || 'jogo não informado';
+      const meta = document.createElement('div');
+      meta.className = 'r-meta';
+      const when = room.createdAt
+        ? new Date(room.createdAt).toLocaleTimeString('pt-BR',
+            { hour: '2-digit', minute: '2-digit' }) : '';
+      const roomMeta = room.gameTransfer || room.gameMeta || null;
+      meta.textContent =
+        String(room.system || '?').toUpperCase() +
+        ' · sala ' + room.id +
+        ' · host ' + (room.host || '—') +
+        ' · ' + room.players + '/' + room.maxPlayers + ' jogadores' +
+        ' · delay ' + (room.delayMode === 'manual' ? 'manual ' + room.delay : 'automático') +
+        ' · ' + (room.transport === 'p2p' ? 'P2P' : 'relay') +
+        (roomMeta && roomMeta.size
+          ? ' · ' + (roomMeta.size / 1048576).toFixed(1).replace('.', ',') +
+            ' MB' + (roomMeta.transferable === false ||
+              roomMeta.size > 50 * 1024 * 1024
+              ? ' (acima de 50 MB: precisa do mesmo arquivo local)'
+              : ' (sem jogo? recebe temporário)')
+          : ' · sem jogo? recebe temporário até 50 MB') +
+        (when ? ' · criada ' + when : '');
+      main.append(game, meta);
+      const join = document.createElement('button');
+      join.type = 'button';
+      join.className = 'r-join';
+      const full = room.players >= room.maxPlayers;
+      join.textContent = full ? 'Cheia'
+        : this.hasLocalNetplayGame() ? 'Entrar' : 'Entrar (receber jogo)';
+      join.disabled = full;
+      join.addEventListener('click', () => this.joinRoom(room.id));
+      card.append(main, join);
+      els.roomsList.appendChild(card);
+    }
+  },
+  tickSingle(buttons, ax, ay) {
+    if (!this.session || this.session.state !== 'playing') return null;
+    return this.session.tickOnce(buttons, ax, ay);
+  }
+};
+
 async function fetchWasmBytes(url) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(url + ' -> HTTP ' + resp.status);
@@ -1131,10 +1452,16 @@ function makeWasmCoreHere(instance, system, host) {
     setInput(player, buttons, ax, ay) {
       if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
     },
+    netplay: window.Netplay ? window.Netplay.makeWasmNetplayCore(ex) : null,
     runFrame() {
       const t0 = performance.now();
       ex.emu_run_frame();
       const t1 = performance.now();
+      return this.publishFrame(t0, t1);
+    },
+    /* Só copia framebuffer+áudio do último quadro (tick do
+       netplay já rodou a emulação dentro do wasm). */
+    publishFrame(t0, t1) {
       const w = Math.min(ex.emu_framebuffer_width() | 0, MAX_W);
       const h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
       const stride = typeof ex.emu_framebuffer_stride === 'function' ? ex.emu_framebuffer_stride() | 0 : w * 4;
@@ -1160,6 +1487,7 @@ function makeDemoCoreHere(host) {
   let frame = 0, px = 120, py = 100, buttons = 0;
   return {
     kind: 'demo',
+    netplay: null,
     open() { frame = 0; },
     setInput(player, b) { if (player === 0) buttons = b; },
     runFrame() {
@@ -1191,6 +1519,26 @@ function makeDemoCoreHere(host) {
 /* ================================================================== */
 const workerHost = {
   worker: null, sab: null, header: null, input: null, fbSab: null,
+  _openWaiters: [],
+  waitOpened(timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject };
+      this._openWaiters.push(waiter);
+      setTimeout(() => {
+        const i = this._openWaiters.indexOf(waiter);
+        if (i >= 0) {
+          this._openWaiters.splice(i, 1);
+          reject(new Error('worker não confirmou a abertura do jogo'));
+        }
+      }, timeoutMs || 20000);
+    });
+  },
+  _settleOpenWaiters(error) {
+    const waiters = this._openWaiters.splice(0);
+    for (const w of waiters) {
+      if (error) w.reject(error); else w.resolve();
+    }
+  },
   staging: new Uint8Array(MAX_W * MAX_H * 4),
   available() {
     return window.crossOriginIsolated === true &&
@@ -1208,12 +1556,27 @@ const workerHost = {
         state.coreKind = msg.kind;
         setStatus((msg.kind === 'wasm' ? 'rodando: ' : 'DEMONSTRAÇÃO (sem core wasm): ') +
           state.gameName + ' [' + msg.system + ']');
+        workerHost._settleOpenWaiters(null);
       } else if (msg.type === 'demo') {
         state.coreKind = 'demo';
         setStatus(msg.text);
       } else if (msg.type === 'error') {
         state.coreKind = 'erro';
         setStatus('erro: ' + msg.text);
+        workerHost._settleOpenWaiters(new Error(msg.text));
+      } else if (msg.type === 'np-reply') {
+        const pending = npPending.get(msg.id);
+        if (pending) {
+          npPending.delete(msg.id);
+          if (msg.error) pending.reject(new Error(msg.error));
+          else pending.resolve(msg.value);
+        }
+      } else if (msg.type === 'np-out') {
+        if (netplayUi.session) netplayUi.session.sendPacket(new Uint8Array(msg.bytes));
+      } else if (msg.type === 'np-stats') {
+        if (netplayUi.session) netplayUi.session.noteCoreStats(msg.stats);
+      } else if (msg.type === 'np-error') {
+        if (netplayUi.session) netplayUi.session.noteCoreError(msg.code);
       } else if (msg.type === 'log') {
         console.log('[worker]', msg.text);
       }
@@ -1311,9 +1674,56 @@ async function resolveCatalogBios(game) {
   return result;
 }
 
-async function openGameBytes(name, gameBuffer, system, biosOverride) {
+function recordRecent(name, system) {
+  try {
+    const key = 'emu-zig-recentes';
+    let list = JSON.parse(localStorage.getItem(key) || '[]');
+    if (!Array.isArray(list)) list = [];
+    list = list.filter((r) => !(r.name === name && r.system === system));
+    list.unshift({ name, system, rom: state.currentRom || null, at: Date.now() });
+    localStorage.setItem(key, JSON.stringify(list.slice(0, 30)));
+  } catch (e) { /* privado */ }
+}
+function loadRecents() {
+  try {
+    const list = JSON.parse(localStorage.getItem('emu-zig-recentes') || '[]');
+    return Array.isArray(list) ? list : [];
+  } catch (e) { return []; }
+}
+
+/* opts: keepNetplay (jogo temporário do guest não derruba a
+   sessão), temporary (só memória: sem Recentes/storage e sem
+   guardar bytes p/ reenviar), awaitOpened (espera o worker
+   confirmar), sha256 (já conferido na transferência). */
+async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
+  opts = opts || {};
+  if (netplayUi.session && !opts.keepNetplay) {
+    netplayUi.disconnect(); // jogo novo: sala antiga cai
+  }
   state.gameName = name;
   state.system = system;
+  if (!opts.temporary) recordRecent(name, system);
+  else state.currentRom = null; // temporário não aponta p/ catálogo/Recentes
+  // Metadados p/ netplay SNES/NES: SHA-256 + bytes só em memória
+  // (até 50 MiB; acima, só meta/hash p/ anunciar e bloquear a
+  // transferência). Temporário recebido não guarda bytes.
+  state.gameMeta = null;
+  if (['snes', 'nes'].includes(system) && window.Netplay) {
+    try {
+      const view = new Uint8Array(gameBuffer);
+      const sha256 = opts.sha256 || await window.Netplay.sha256Hex(view);
+      const maxBytes = window.Netplay.GAME_TRANSFER_MAX_BYTES;
+      state.gameMeta = {
+        name, system, size: view.length, sha256,
+        temporary: !!opts.temporary,
+        bytes: (!opts.temporary && view.length <= maxBytes)
+          ? view.slice() : null
+      };
+    } catch (e) {
+      console.log('[netplay] sem metadados do jogo:', e.message);
+      state.gameMeta = null;
+    }
+  }
   state.paused = false;
   els.btnPause.textContent = '⏸ Pausar';
   setStatus('abrindo ' + name + ' [' + system + ']…');
@@ -1341,7 +1751,9 @@ async function openGameBytes(name, gameBuffer, system, biosOverride) {
   els.dropzone.hidden = true;
 
   if (state.threadMode === 'worker') {
+    const opened = opts.awaitOpened ? workerHost.waitOpened() : null;
     workerHost.open(system, gameBuffer, biosBytes, wasmUrlsFor(system));
+    if (opened) await opened;
   } else {
     try {
       await singleHost.open(system, new Uint8Array(gameBuffer), biosBytes, wasmUrlsFor(system));
@@ -1350,6 +1762,7 @@ async function openGameBytes(name, gameBuffer, system, biosOverride) {
     } catch (e) {
       state.coreKind = 'erro';
       setStatus('erro ao abrir: ' + e.message);
+      if (opts.awaitOpened) throw e;
     }
   }
 }
@@ -1457,17 +1870,42 @@ function renderCatalog() {
     });
     els.consoleList.appendChild(btn);
   };
-  mkConsole('todos', 'Todos', catalog.games.length);
+  mkConsole('todos', '📚 Biblioteca', catalog.games.length);
+  mkConsole('recentes', '🕘 Recentes', loadRecents().length);
+  mkConsole('netplay', '🌐 Netplay', netplayUi.rooms.length);
   for (const [id, label] of CATALOG_PLATFORMS) {
     mkConsole(id, label, counts[id] || 0);
   }
+  // Aba Netplay: pane de salas no lugar do grid de jogos.
+  const isNetplay = catalog.selected === 'netplay';
+  els.netplayPane.hidden = !isNetplay;
+  els.gamesGrid.hidden = isNetplay;
+  if (isNetplay) {
+    els.gamesTitle.textContent = '🌐 Netplay — salas abertas';
+    els.gamesCount.textContent = netplayUi.rooms.length + ' sala(s)';
+    netplayUi.renderRooms();
+    return;
+  }
 
   const q = catalog.query.trim().toLowerCase();
-  const shown = catalog.games.filter((g) =>
-    (catalog.selected === 'todos' || g.system === catalog.selected) &&
-    (!q || g.name.toLowerCase().includes(q)));
+  let shown;
+  if (catalog.selected === 'recentes') {
+    shown = loadRecents().map((r) => {
+      const found = catalog.games.find((g) => r.rom && g.rom === r.rom) ||
+        catalog.games.find((g) => g.system === r.system &&
+          String(g.rom).split('/').pop() === r.name);
+      return found || { id: 'recente:' + r.name, name: r.name, system: r.system,
+        rom: r.rom || r.name, maxPlayers: 2, recentOnly: true };
+    }).filter((g) => !q || g.name.toLowerCase().includes(q));
+  } else {
+    shown = catalog.games.filter((g) =>
+      (catalog.selected === 'todos' || g.system === catalog.selected) &&
+      (!q || g.name.toLowerCase().includes(q)));
+  }
   els.gamesTitle.textContent = catalog.selected === 'todos'
-    ? 'Todos os jogos' : platformLabel(catalog.selected);
+    ? '📚 Biblioteca — todos os jogos'
+    : catalog.selected === 'recentes' ? '🕘 Recentes'
+    : platformLabel(catalog.selected);
   els.gamesCount.textContent = shown.length === 1 ? '1 jogo' : shown.length + ' jogos';
 
   els.gamesGrid.textContent = '';
@@ -1502,7 +1940,14 @@ function renderCatalog() {
       String(g.rom).split('/').pop();
     card.append(chip, name, meta);
     if (catalog.downloading === g.id) card.disabled = true;
-    card.addEventListener('click', () => { audio.unlock(); openCatalogGame(g); });
+    card.addEventListener('click', () => {
+      audio.unlock();
+      if (g.recentOnly) {
+        setStatus('"' + g.name + '" foi aberto do aparelho — use Abrir arquivo… p/ jogar de novo');
+        return;
+      }
+      openCatalogGame(g);
+    });
     els.gamesGrid.appendChild(card);
   }
 }
@@ -1637,6 +2082,7 @@ async function openCatalogGame(game) {
           ' tracks; baixando só a de dados (' + dataFile + ') nesta etapa');
       }
     }
+    state.currentRom = game.rom;
     buffer = await fetchWithProgress(romUrl(rom), game.name);
     const fileName = rom.split('/').pop();
     await openGameBytes(fileName, buffer, game.system, bios);
@@ -1678,6 +2124,12 @@ function updateOverlay(now) {
     state.fps.toFixed(1).replace('.', ',') + ' fps · ' +
     (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
     ' · ' + core + ' · raster CPU wasm\n' +
+    (netplayUi.state === 'playing' && netplayUi.stats
+      ? 'netplay ' + (netplayUi.stats.transport === 'p2p' ? 'P2P' : 'relay-fallback') +
+        ' · delay ' + netplayUi.stats.delay +
+        (netplayUi.stats.delayMode === 'auto' ? ' auto' : ' manual') +
+        ' · stalls ' + netplayUi.stats.stalls + '\n'
+      : '') +
     thread + ' · ' + WASM_DETECT.label +
     (state.wasmFile ? ' (' + state.wasmFile + ')' : '') +
     ' · áudio ' + state.audioMode +
@@ -1695,8 +2147,15 @@ function mainLoop(now) {
     if (!state.paused) frame = workerHost.pollFrame();
     audio.drainRing(workerHost.sab);
   } else if (!state.paused && singleHost.core) {
-    const r = singleHost.runFrame(buttons, inputState.ax, inputState.ay);
-    if (r) frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+    const npRan = netplayUi.tickSingle(buttons, inputState.ax, inputState.ay);
+    if (npRan === null) {
+      const r = singleHost.runFrame(buttons, inputState.ax, inputState.ay);
+      if (r) frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+    } else if (npRan > 0) {
+      const r = singleHost.core.publishFrame(performance.now(), performance.now());
+      frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+    }
+    // npRan === 0: stall/buffer — segura o último quadro.
   }
 
   if (frame) {
@@ -1811,6 +2270,53 @@ function wireUi() {
   els.btnPause.addEventListener('click', togglePause);
   $('btn-touch').addEventListener('click', () => { els.touch.hidden = !els.touch.hidden; });
   $('btn-help').addEventListener('click', () => { els.panel.hidden = !els.panel.hidden; });
+  $('btn-netplay').addEventListener('click', () => {
+    // Dentro do jogo: cria a sala do jogo atual (aparece na aba
+    // Netplay). Sem jogo SNES/NES: abre a lista de salas.
+    if (state.gameName && ['snes', 'nes'].includes(state.system) &&
+        els.dropzone.hidden) {
+      els.panel.hidden = false;
+      $('netplay-title').scrollIntoView({ block: 'start' });
+      netplayUi.createRoom();
+    } else {
+      els.dropzone.hidden = false;
+      catalog.selected = 'netplay';
+      renderCatalog();
+      netplayUi.openRooms();
+    }
+  });
+  els.btnNetplayCreate.addEventListener('click', () => netplayUi.createRoom());
+  els.btnNetplayConnect.addEventListener('click', () => netplayUi.connectByCode());
+  $('btn-rooms-refresh').addEventListener('click', () => netplayUi.refreshRooms());
+  els.roomsUrl.addEventListener('change', () => {
+    els.netplayUrl.value = els.roomsUrl.value.trim();
+    netplayUi.openRooms();
+  });
+  // Clicar em Netplay na coluna da biblioteca liga a lista ao vivo.
+  els.consoleList.addEventListener('click', () => {
+    if (catalog.selected === 'netplay') netplayUi.openRooms();
+  });
+  els.btnNetplayDisconnect.addEventListener('click', () => netplayUi.disconnect());
+  $('btn-netplay-room').addEventListener('click', () => {
+    const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+    let code = '';
+    for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
+    els.netplayRoom.value = code;
+  });
+  els.netplayDelayMode.addEventListener('change', () => netplayUi.delayChanged());
+  els.netplayDelay.addEventListener('change', () => netplayUi.delayChanged());
+  try {
+    els.netplayUrl.value = localStorage.getItem('netplay-url') ||
+      (location.protocol === 'https:'
+        ? 'wss://' + location.host + '/netplay'
+        : 'ws://127.0.0.1:3000/netplay');
+    els.netplayRoom.value = localStorage.getItem('netplay-room') || '';
+    els.netplayName.value = localStorage.getItem('netplay-name') || '';
+    els.netplayTurn.value = localStorage.getItem('netplay-turn') || '';
+    els.roomsUrl.value = els.netplayUrl.value;
+  } catch (e) {
+    els.netplayUrl.value = 'ws://127.0.0.1:3000/netplay';
+  }
   $('btn-panel-close').addEventListener('click', () => { els.panel.hidden = true; });
 
   window.addEventListener('keydown', (e) => {

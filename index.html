@@ -42,6 +42,7 @@
   <button id="btn-full" type="button" title="F11 — tela cheia">F11 · Tela cheia</button>
   <button id="btn-pause" type="button" title="Pausar/retomar a emulação">⏸ Pausar</button>
   <button id="btn-touch" type="button" title="Mostrar/ocultar controles de toque">🎮 Toque</button>
+  <button id="btn-netplay" type="button" title="Netplay P2P: com jogo SNES/NES aberto, cria a sala dele (aparece na aba Netplay); sem jogo, abre a lista de salas p/ entrar e receber o jogo temporário (até 50 MB)">🌐 Netplay</button>
   <button id="btn-help" type="button" title="Ajuda, controles e BIOS">? Ajuda/BIOS</button>
 </header>
 
@@ -56,6 +57,8 @@
   <canvas id="canvas-canvas2d" hidden aria-label="Apresentação Canvas2D"></canvas>
 
   <div id="overlay" aria-live="off">iniciando…</div>
+  <!-- Overlay vertical do netplay: todos os jogadores + latência -->
+  <div id="netplay-overlay" hidden aria-live="off"></div>
 
   <!-- Biblioteca (layout do GameLauncher Unity): coluna 1 consoles,
        coluna 2 jogos em grid. Já aparece por padrão ao abrir; clicar
@@ -82,6 +85,26 @@
             <span id="games-count"></span>
           </div>
           <div id="games-grid" role="list"></div>
+          <div id="netplay-pane" hidden>
+            <p class="hint">Salas abertas agora — clique em Entrar <strong>mesmo sem
+              o jogo</strong>: se ele tiver até <strong>50 MB</strong>, o host envia
+              temporário P2P (só nesta sessão, nada fica salvo); acima de 50 MB
+              você precisa abrir <strong>o mesmo arquivo local</strong> (a sessão
+              mostra o SHA-256 esperado). Inputs vão P2P (DataChannel);
+              o servidor só lista as salas e troca a sinalização.</p>
+            <div class="netplay-transfer" hidden>
+              <progress max="100" value="0"></progress>
+              <span class="nt-text"></span>
+            </div>
+            <div class="rooms-bar">
+              <input id="rooms-url" type="text" spellcheck="false"
+                placeholder="ws://127.0.0.1:3000/netplay" autocomplete="off"
+                aria-label="Servidor de salas">
+              <button id="btn-rooms-refresh" type="button">🔄 Atualizar salas</button>
+            </div>
+            <p class="hint" id="rooms-status">lista de salas desligada</p>
+            <div id="rooms-list" role="list"></div>
+          </div>
         </div>
       </div>
       <p class="drop-small launcher-foot">
@@ -128,6 +151,65 @@
 
 <aside id="panel" hidden>
   <button id="btn-panel-close" type="button" aria-label="Fechar">✕</button>
+
+  <h2 id="netplay-title">Netplay P2P (SNES/NES)</h2>
+  <p class="hint">
+    Dois jogadores, SNES ou NES. O host anuncia o jogo (metadados +
+    SHA-256): guest <strong>sem o jogo</strong> (ou com hash diferente) recebe
+    ele <strong>temporário P2P até 50 MB</strong>, em canal separado dos inputs,
+    só na memória da sessão (nada fica salvo); acima de 50 MB a
+    transferência é bloqueada e o guest precisa abrir <strong>o mesmo
+    arquivo local</strong>, mesmo SHA-256. Os inputs vão <strong>direto entre
+    os jogadores</strong> (WebRTC DataChannel P2P); o servidor websocket é só
+    salas/sinalização — nenhuma ROM/BIOS passa por ele.
+    Se o P2P não fechar (NAT sem TURN, navegador sem WebRTC), cai p/ relay
+    do servidor <strong>declarado na tela</strong>. Ao conectar, o jogo
+    <strong>reinicia sincronizado</strong>; atraso vira pausa curta (stall),
+    nunca dessincronia. Servidor: <code>node web/netplay-server.js --port 3000</code>;
+    página em https (Pages) exige <code>wss://</code> atrás de proxy TLS.
+    Salas criadas aparecem na <strong>aba Netplay</strong> da biblioteca,
+    igual a Recentes/consoles.
+  </p>
+  <div class="netplay-grid">
+    <label>Servidor
+      <input id="netplay-url" type="text" spellcheck="false"
+        placeholder="ws://127.0.0.1:3000/netplay" autocomplete="off">
+    </label>
+    <label>Sala (mesmo código dos dois lados)
+      <span class="netplay-room-row">
+        <input id="netplay-room" type="text" spellcheck="false" maxlength="32"
+          placeholder="ex.: bomberman-1" autocomplete="off">
+        <button id="btn-netplay-room" type="button" title="Gerar código de sala">🎲</button>
+      </span>
+    </label>
+    <label>Delay de input
+      <select id="netplay-delay-mode">
+        <option value="auto" selected>Automático (pelo RTT medido)</option>
+        <option value="manual">Manual</option>
+      </select>
+    </label>
+    <label>Delay manual (quadros)
+      <input id="netplay-delay" type="number" min="1" max="8" step="1" value="2">
+    </label>
+    <label>Seu nome na sala
+      <input id="netplay-name" type="text" maxlength="40" placeholder="ex.: Abner" autocomplete="off">
+    </label>
+    <label>TURN (opcional, p/ NAT restrito)
+      <input id="netplay-turn" type="text" spellcheck="false"
+        placeholder="turn:host:3478 (usuário:senha@host também)" autocomplete="off">
+    </label>
+  </div>
+  <p class="netplay-actions">
+    <button id="btn-netplay-create" type="button">🌐 Criar sala do jogo atual</button>
+    <button id="btn-netplay-connect" type="button">Entrar pelo código</button>
+    <button id="btn-netplay-disconnect" type="button" disabled>Desconectar</button>
+  </p>
+  <p class="hint" id="netplay-status">netplay desligado — abra um jogo SNES/NES p/ criar sala, ou entre sem jogo numa sala da aba Netplay.</p>
+  <div class="netplay-transfer" hidden>
+    <progress max="100" value="0"></progress>
+    <span class="nt-text"></span>
+  </div>
+  <p class="hint" id="netplay-stats"></p>
 
   <h2>BIOS — do servidor ou apontada uma vez</h2>
   <p class="hint">
@@ -226,6 +308,7 @@
 <script src="compat.js"></script>
 <script src="bios-server.js"></script>
 <script src="presenter-selection.js"></script>
+<script src="netplay.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>

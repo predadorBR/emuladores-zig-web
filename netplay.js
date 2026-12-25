@@ -1,0 +1,2226 @@
+/* Emuladores Zig — netplay lockstep P2P (cliente web).
+ *
+ * Transporte (2026-12-25): os INPUTS vão por WebRTC DataChannel
+ * direto entre os jogadores (P2P). O websocket é SÓ sinalização e
+ * salas (listar/criar/entrar, SDP/ICE, heartbeat) — ver
+ * web/netplay-relay.js e docs/NETPLAY.md. Fallback relay pelo
+ * websocket só quando o P2P falha de verdade (sem WebRTC no
+ * navegador, ICE não conecta/NAT sem TURN) e sempre DECLARADO na
+ * UI (transport:'relay-fallback'), nunca silencioso.
+ *
+ * Transferência temporária do jogo (2026-12-25): o host anuncia
+ * metadados + SHA-256 pelo 'ctl'; guest sem o jogo (ou com hash
+ * diferente) pede e recebe os bytes por um DataChannel 'game'
+ * confiável/ordenado, SEPARADO dos inputs, só em memória da
+ * sessão (nada em localStorage/IndexedDB/OPFS/Recentes). Limite
+ * de 50 MiB: acima disso a transferência é bloqueada dos dois
+ * lados e o guest precisa abrir o mesmo arquivo local (o erro
+ * mostra tamanho + SHA-256 esperado). Websocket continua só
+ * salas/sinalização: sem P2P (fallback relay) não há transferência.
+ *
+ * Canais por peer (mesh: um RTCPeerConnection por outro jogador;
+ * a sessão de jogo atual é de 2 jogadores — emu_netplay_begin
+ * recusa player>1 — então a sala web nasce com maxPlayers=2):
+ *   'ctl'    confiável/ordenado: hello, start, delay, resend, bye,
+ *            game-meta/game-request/game-ready/game-error
+ *   'game'   confiável/ordenado: chunks NGC1 do jogo temporário
+ *            (só guest sem jogo/hash diferente, até 50 MiB)
+ *   'inputs' unordered + maxRetransmits:0: pacotes NPK2 (NPK1 legado aceito) e ping/pong.
+ *            Perda não trava nem dessincroniza: cada NPK2 repete os
+ *            últimos 8 inputs (core) e, se o buraco passar disso, o
+ *            receptor pede resend pelo ctl e o emissor reenvia do
+ *            anel local de pacotes. Stall, nunca input inventado.
+ *
+ * A sessão lockstep (ring, stall, hash de desync) mora no core Zig
+ * (src/core/netplay*.zig, exports emu_netplay_*). Aqui: salas,
+ * sinalização, DataChannel, ping/RTT por jogador, delay
+ * adaptativo opcional (manual 1..8 também) e modelo do overlay.
+ * Roda na thread principal (RTCPeerConnection não existe em
+ * worker): no modo worker o core é remoto (remoteCore via
+ * postMessage) e os pacotes cruzam main<->worker; no single-thread
+ * o core é direto. No Node (testes) RTC é injetado/simulado.
+ */
+(function (global) {
+  'use strict';
+
+  var FRAME_MS = 1000 / 60;
+  var DEFAULT_ICE_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+
+  /* Menor delay (quadros) que cobre RTT/2 + jitter — mesma conta
+     do core (netplay.recommendedDelay): 16 ms->1, 50->2, 100->3. */
+  function recommendedDelay(rttMs, jitterMs, minFrames, maxFrames) {
+    var min = minFrames == null ? 1 : minFrames;
+    var max = maxFrames == null ? 8 : maxFrames;
+    var need = (rttMs || 0) / 2 + (jitterMs || 0);
+    var delay = Math.ceil(need / FRAME_MS);
+    return Math.max(min, Math.min(max, delay));
+  }
+
+  function clampDelay(n) {
+    n = parseInt(n, 10);
+    return Number.isInteger(n) ? Math.max(1, Math.min(8, n)) : 2;
+  }
+
+  /* Delay adaptativo (opcional; manual é escolha do usuário):
+     usa RTT + jitter + perda de ping + stalls do core.
+     Sobe NA HORA que a recomendação sobe (ou stall/perda pede
+     colchão); desce devagar, só após `downSamples` amostras
+     seguidas recomendando menos (histerese, sem oscilar). */
+  function AdaptiveDelayController(opts) {
+    opts = opts || {};
+    this.min = opts.min || 1;
+    this.max = opts.max || 8;
+    this.current = clampDelay(opts.initial || 2);
+    this.downSamples = opts.downSamples || 40; // ~20 s a 2 ping/s
+    this._downStreak = 0;
+    this.recommended = this.current;
+    this.lastReason = 'inicial';
+  }
+  AdaptiveDelayController.prototype.observe = function (sample) {
+    sample = sample || {};
+    var rec = recommendedDelay(sample.rttMs || 0, sample.jitterMs || 0, this.min, this.max);
+    var reason = 'RTT/jitter';
+    // Perda: pacote perdido custa ~1 quadro de espera; colchão extra.
+    if ((sample.lossRatio || 0) >= 0.05) { rec += 1; reason = 'perda de pacotes'; }
+    if ((sample.lossRatio || 0) >= 0.2) { rec += 1; reason = 'perda alta'; }
+    // Stall recente: o colchão atual não cobriu — sobe 1 já.
+    if ((sample.stallsDelta || 0) > 0 && rec <= this.current) {
+      rec = this.current + 1; reason = 'stall (input atrasou)';
+    }
+    rec = Math.max(this.min, Math.min(this.max, rec));
+    this.recommended = rec;
+    if (rec > this.current) {
+      this.current = rec;
+      this._downStreak = 0;
+      this.lastReason = reason;
+    } else if (rec < this.current) {
+      this._downStreak++;
+      if (this._downStreak >= this.downSamples) {
+        this.current = rec;
+        this._downStreak = 0;
+        this.lastReason = 'conexão melhorou (descida lenta)';
+      }
+    } else {
+      this._downStreak = 0;
+    }
+    return this.current;
+  };
+  AdaptiveDelayController.prototype.setManual = function (frames) {
+    this.current = clampDelay(frames);
+    this._downStreak = 0;
+    this.lastReason = 'manual';
+    return this.current;
+  };
+
+  /* Qualidade p/ overlay (cor + texto, nunca só cor). */
+  function qualityOf(rttMs, jitterMs, lossRatio) {
+    if (rttMs == null || !(rttMs >= 0)) return { label: 'sem dados', cls: 'unknown' };
+    if (rttMs <= 60 && (jitterMs || 0) <= 15 && (lossRatio || 0) < 0.02) {
+      return { label: 'boa', cls: 'good' };
+    }
+    if (rttMs <= 140 && (jitterMs || 0) <= 40 && (lossRatio || 0) < 0.08) {
+      return { label: 'ok', cls: 'ok' };
+    }
+    return { label: 'ruim', cls: 'bad' };
+  }
+
+  /* Modelo puro do overlay vertical de jogadores (testável sem DOM):
+     uma linha por jogador, ex. "Jogador 1 - 6 MS (você) · boa",
+     + linha de delay/transporte. Latência = RTT do ping pelo
+     DataChannel até aquele jogador (local = 0). */
+  function overlayModel(info) {
+    info = info || {};
+    var lines = [];
+    var players = (info.players || []).slice().sort(function (a, b) {
+      return a.player - b.player;
+    });
+    players.forEach(function (p) {
+      var q = p.local ? { label: 'local', cls: 'good' }
+        : qualityOf(p.rttMs, p.jitterMs, p.lossRatio);
+      var ms = p.local ? 0 : (p.rttMs == null ? null : Math.round(p.rttMs));
+      lines.push({
+        player: p.player,
+        cls: q.cls,
+        text: 'Jogador ' + (p.player + 1) + ' - ' +
+          (ms == null ? '… MS' : ms + ' MS') +
+          (p.local ? ' (você)' : '') +
+          (p.name ? ' · ' + p.name : '') +
+          ' · ' + q.label
+      });
+    });
+    lines.push({
+      player: -1,
+      cls: 'meta',
+      text: 'delay ' + (info.delay || '?') + ' quadro(s) ' +
+        (info.delayMode === 'manual' ? 'manual' : 'automático') +
+        ' · ' + (info.transport === 'p2p' ? 'P2P DataChannel'
+          : info.transport === 'relay-fallback' ? 'relay (fallback: P2P falhou)'
+          : info.transport === 'relay-legacy' ? 'relay (cliente legado)'
+          : 'conectando…') +
+        (info.stalls != null ? ' · stalls ' + info.stalls : '')
+    });
+    return lines;
+  }
+
+  /* Espelho JS do hello (24 B) só p/ leitura/UI/teste. */
+  function decodeHello(bytes) {
+    if (!bytes || bytes.length < 24) return null;
+    var magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+    if (magic !== 'NPH1') return null;
+    var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return {
+      version: bytes[4],
+      playerCount: bytes[5],
+      delayFrames: bytes[6],
+      checkFramebuffer: bytes[7] !== 0,
+      systemId: view.getUint16(8, true),
+      gameHash: view.getBigUint64(16, true).toString(16).padStart(16, '0')
+    };
+  }
+  function isHello(bytes) {
+    return bytes && bytes.length >= 4 &&
+      bytes[0] === 0x4e && bytes[1] === 0x50 && bytes[2] === 0x48 && bytes[3] === 0x31;
+  }
+  /* Cabeçalho do pacote de inputs do core (src/core/netplay.zig):
+     NPK2 (atual, 56 B): player [5], count [6], seq u32 [8],
+     frame u32 LE [32..36]. NPK1 (legado, 40 B): frame u64 [8..16].
+     Inputs cobrem frame-count+1 .. frame (redundância do core).
+     Sem reconhecer o NPK2, resend/detecção de buraco morrem. */
+  function parseInputPacket(bytes) {
+    if (!bytes || bytes.length < 40) return null;
+    if (!(bytes[0] === 0x4e && bytes[1] === 0x50 && bytes[2] === 0x4b)) {
+      return null;
+    }
+    var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (bytes[3] === 0x32) { // '2' = NPK2
+      if (bytes.length < 56) return null;
+      return {
+        player: bytes[5], count: bytes[6],
+        frame: view.getUint32(32, true),
+        seq: view.getUint32(8, true)
+      };
+    }
+    if (bytes[3] !== 0x31) return null; // '1' = NPK1 legado
+    return {
+      player: bytes[5],
+      count: bytes[6],
+      frame: Number(view.getBigUint64(8, true))
+    };
+  }
+
+  /* OverlayState do core (extern, só inteiros; layout em
+     src/core/netplay.zig): 12 B de cabeçalho u8, 11×u32, i64,
+     8 peers × 32 B. Lê se o export existir; wasm antigo -> null. */
+  function readOverlayState(ex) {
+    if (!ex || typeof ex.emu_netplay_overlay_ptr !== 'function') return null;
+    var ptr = ex.emu_netplay_overlay_ptr() >>> 0;
+    if (!ptr) return null;
+    var v = new DataView(ex.memory.buffer, ptr, 64 + 8 * 32);
+    var peers = [];
+    var count = Math.min(8, v.getUint8(7));
+    for (var i = 0; i < count; i++) {
+      var o = 64 + i * 32;
+      peers.push({
+        player: v.getUint8(o), seen: v.getUint8(o + 1) !== 0,
+        quality: v.getUint8(o + 2), score: v.getUint8(o + 3),
+        rttAvgMs: v.getUint32(o + 4, true),
+        rttP95Ms: v.getUint32(o + 8, true),
+        jitterMs: v.getUint32(o + 12, true),
+        lossPermille: v.getUint32(o + 16, true),
+        stallTicks: v.getUint32(o + 20, true),
+        inputLeadFrames: v.getInt32(o + 24, true),
+        reportedDelay: v.getUint8(o + 28),
+        reportedMode: v.getUint8(o + 29)
+      });
+    }
+    return {
+      mode: v.getUint8(0), delayCurrent: v.getUint8(1),
+      delayRecommended: v.getUint8(2), delayEffective: v.getUint8(3),
+      reason: v.getUint8(4), quality: v.getUint8(5),
+      score: v.getUint8(6), playerCount: count,
+      localPlayer: v.getUint8(8), buffered: v.getUint8(9) !== 0,
+      rttMs: v.getUint32(12, true), rttP95Ms: v.getUint32(16, true),
+      jitterMs: v.getUint32(20, true),
+      lossPermille: v.getUint32(24, true),
+      stallPermille: v.getUint32(28, true),
+      localFrameMsX100: v.getUint32(32, true),
+      localFpsX10: v.getUint32(36, true),
+      cooldownTicks: v.getUint32(40, true),
+      framesExecuted: v.getUint32(44, true),
+      stallTicks: v.getUint32(48, true),
+      maxStallStreak: v.getUint32(52, true),
+      desyncFrame: Number(v.getBigInt64(56, true)),
+      peers: peers
+    };
+  }
+
+  /* Adaptador do core wasm (exports emu_netplay_*). Null se antigo. */
+  function makeWasmNetplayCore(ex) {
+    if (!ex || typeof ex.emu_netplay_supported !== 'function') return null;
+    var memory = ex.memory;
+    function readBytes(ptr, len) {
+      return new Uint8Array(new Uint8Array(memory.buffer, ptr >>> 0, len));
+    }
+    function writeBytes(bytes) {
+      var ptr = ex.emu_alloc(bytes.length) >>> 0;
+      if (!ptr) throw new Error('emu_alloc retornou 0 (netplay)');
+      new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+      return ptr;
+    }
+    return {
+      supported: function () { return ex.emu_netplay_supported() === 1; },
+      gameHashHex: function () {
+        var lo = ex.emu_netplay_game_hash_lo() >>> 0;
+        var hi = ex.emu_netplay_game_hash_hi() >>> 0;
+        return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
+      },
+      hello: function (delay, checkFramebuffer) {
+        var len = ex.emu_netplay_hello(delay, checkFramebuffer ? 1 : 0);
+        if (len <= 0) throw new Error('emu_netplay_hello retornou ' + len);
+        return readBytes(ex.emu_netplay_packet_ptr(), len);
+      },
+      negotiate: function (remoteHello, delay, checkFramebuffer) {
+        var ptr = writeBytes(remoteHello);
+        try {
+          return ex.emu_netplay_negotiate(ptr, remoteHello.length, delay, checkFramebuffer ? 1 : 0);
+        } finally {
+          if (typeof ex.emu_free === 'function') ex.emu_free(ptr, remoteHello.length);
+        }
+      },
+      begin: function (player, delay, adaptive, checkFramebuffer) {
+        return ex.emu_netplay_begin(player, delay, adaptive ? 1 : 0, checkFramebuffer ? 1 : 0);
+      },
+      end: function () { ex.emu_netplay_end(); },
+      submit: function (buttons, ax, ay) {
+        // Com relógio: liga o ping/ack embutido do NPK2 (RTT/perda
+        // por peer no overlayState). Wasm antigo cai no sem-relógio.
+        var len = (typeof ex.emu_netplay_submit_at === 'function')
+          ? ex.emu_netplay_submit_at(buttons, ax || 0, ay || 0,
+              (performance.now() >>> 0))
+          : ex.emu_netplay_submit(buttons, ax || 0, ay || 0);
+        if (len <= 0) throw new Error('emu_netplay_submit retornou ' + len);
+        return readBytes(ex.emu_netplay_packet_ptr(), len);
+      },
+      receive: function (bytes) {
+        var ptr = writeBytes(bytes);
+        try {
+          return (typeof ex.emu_netplay_receive_at === 'function')
+            ? ex.emu_netplay_receive_at(ptr, bytes.length,
+                (performance.now() >>> 0))
+            : ex.emu_netplay_receive(ptr, bytes.length);
+        } finally {
+          if (typeof ex.emu_free === 'function') ex.emu_free(ptr, bytes.length);
+        }
+      },
+      tick: function (maxFrames) { return ex.emu_netplay_tick(maxFrames || 3); },
+      observeRttMs: function (ms) { ex.emu_netplay_observe_rtt(ms); },
+      requestManualDelay: function (frames) { ex.emu_netplay_request_delay(frames); },
+      setAdaptive: function (on) { ex.emu_netplay_set_adaptive(on ? 1 : 0); },
+      stats: function () {
+        return {
+          frames: ex.emu_netplay_stat_frames(),
+          stalls: ex.emu_netplay_stat_stalls(),
+          maxStallStreak: ex.emu_netplay_stat_max_stall(),
+          delay: ex.emu_netplay_stat_delay(),
+          effectiveDelay: ex.emu_netplay_stat_effective_delay(),
+          recommended: ex.emu_netplay_stat_recommended(),
+          rttMs: ex.emu_netplay_stat_rtt_ms(),
+          desyncFrame: ex.emu_netplay_stat_desync_frame(),
+          buffered: ex.emu_netplay_stat_buffered() === 1,
+          overlay: readOverlayState(ex)
+        };
+      }
+    };
+  }
+
+  /* ================================================================
+   * Transferência temporária do jogo p/ guest sem jogo.
+   *
+   * Regras (Abner, 2026-12-25):
+   *  - host anuncia metadados + SHA-256 (ctl P2P; também vão na
+   *    criação da sala p/ o servidor listar quando ele passar os
+   *    campos — hoje o relay descarta campos extras da sala, então
+   *    a fonte da verdade é o anúncio P2P);
+   *  - até 50 MiB o guest sem jogo (ou com hash diferente) pede e
+   *    recebe em chunks por DataChannel 'game' confiável/ordenado,
+   *    separado do canal de inputs; progresso em MB/%/velocidade;
+   *  - acima de 50 MiB NÃO transfere (bloqueio nos dois lados):
+   *    guest precisa do mesmo arquivo local, mesmo SHA-256;
+   *  - bytes só em memória da sessão: nada é persistido (sem
+   *    localStorage/IndexedDB/OPFS/Recentes) e as referências são
+   *    soltas ao desconectar/terminar de abrir no core.
+   * ================================================================ */
+  var GAME_TRANSFER_MAX_BYTES = 50 * 1024 * 1024; // 50 MiB
+  var GAME_CHUNK_BYTES = 64 * 1024; // seguro p/ SCTP/DataChannel
+  var GAME_CHUNK_HEADER_BYTES = 12; // 'NGC1' + índice u32 + offset u32
+  var GAME_SYSTEMS = ['snes', 'nes'];
+
+  function formatMb(bytes) {
+    return (bytes / 1048576).toFixed(1).replace('.', ',');
+  }
+  function isSha256Hex(v) {
+    return typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v);
+  }
+  /* Nome vindo do peer é só rótulo de exibição: sem caminho, sem
+     controle, curto. Nunca vira caminho de arquivo. */
+  function sanitizeGameName(name) {
+    var clean = String(name == null ? '' : name)
+      .replace(/\\/g, '/').split('/').pop()
+      .replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120);
+    return clean || 'jogo temporário';
+  }
+
+  /* SHA-256 puro (fallback p/ contexto sem crypto.subtle, ex.:
+     página http em IP da LAN; e p/ teste no Node). Incremental. */
+  var SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+    0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+  function Sha256() {
+    this._h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    this._buf = new Uint8Array(64);
+    this._bufLen = 0;
+    this._total = 0;
+    this._w = new Uint32Array(64);
+  }
+  Sha256.prototype._block = function (bytes, offset) {
+    var w = this._w, h = this._h, i;
+    for (i = 0; i < 16; i++) {
+      var o = offset + i * 4;
+      w[i] = ((bytes[o] << 24) | (bytes[o + 1] << 16) |
+        (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
+    }
+    function rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
+    for (i = 16; i < 64; i++) {
+      var s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      var s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    var a = h[0], b = h[1], c = h[2], d = h[3];
+    var e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (i = 0; i < 64; i++) {
+      var S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+      var ch = ((e & f) ^ (~e & g)) >>> 0;
+      var t1 = (hh + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      var S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+      var maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      var t2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0;
+    h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0;
+    h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+  };
+  Sha256.prototype.update = function (bytes) {
+    bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    this._total += bytes.length;
+    var offset = 0;
+    if (this._bufLen > 0) {
+      var take = Math.min(64 - this._bufLen, bytes.length);
+      this._buf.set(bytes.subarray(0, take), this._bufLen);
+      this._bufLen += take;
+      offset += take;
+      if (this._bufLen === 64) { this._block(this._buf, 0); this._bufLen = 0; }
+    }
+    while (offset + 64 <= bytes.length) {
+      this._block(bytes, offset);
+      offset += 64;
+    }
+    if (offset < bytes.length) {
+      this._buf.set(bytes.subarray(offset), 0);
+      this._bufLen = bytes.length - offset;
+    }
+    return this;
+  };
+  Sha256.prototype.digestHex = function () {
+    // Padding numa cópia do estado (digest não destrói o objeto).
+    var clone = new Sha256();
+    clone._h.set(this._h);
+    clone._buf.set(this._buf);
+    clone._bufLen = this._bufLen;
+    clone._total = this._total;
+    var bitLenHi = Math.floor(this._total / 0x20000000) >>> 0;
+    var bitLenLo = (this._total << 3) >>> 0;
+    var padLen = (clone._bufLen < 56 ? 56 : 120) - clone._bufLen;
+    var pad = new Uint8Array(padLen + 8);
+    pad[0] = 0x80;
+    var v = new DataView(pad.buffer);
+    v.setUint32(padLen, bitLenHi, false);
+    v.setUint32(padLen + 4, bitLenLo, false);
+    clone.update(pad);
+    var hex = '';
+    for (var i = 0; i < 8; i++) hex += clone._h[i].toString(16).padStart(8, '0');
+    return hex;
+  };
+  function sha256HexSync(bytes) {
+    return new Sha256().update(bytes).digestHex();
+  }
+  /* Prefere crypto.subtle (rápido p/ 50 MiB); sem ele, o puro. */
+  function sha256Hex(bytes) {
+    var view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    var subtle = (typeof crypto !== 'undefined' && crypto.subtle &&
+      typeof crypto.subtle.digest === 'function') ? crypto.subtle : null;
+    if (!subtle) return Promise.resolve(sha256HexSync(view));
+    // subtle exige ArrayBuffer/view comum (não SharedArrayBuffer).
+    var copy = new Uint8Array(view.length);
+    copy.set(view);
+    return subtle.digest('SHA-256', copy).then(function (digest) {
+      var out = new Uint8Array(digest), hex = '';
+      for (var i = 0; i < out.length; i++) {
+        hex += out[i].toString(16).padStart(2, '0');
+      }
+      return hex;
+    }).catch(function () { return sha256HexSync(view); });
+  }
+
+  /* Valida/normaliza metadados anunciados pelo host. Acima do
+     limite NÃO é metadado inválido: volta ok com transferable
+     false p/ o guest mostrar tamanho+hash e pedir o arquivo local. */
+  function validateGameMeta(raw) {
+    raw = raw || {};
+    var system = String(raw.system || '').toLowerCase();
+    var size = Number(raw.size);
+    var sha256 = String(raw.sha256 || '').toLowerCase();
+    if (GAME_SYSTEMS.indexOf(system) < 0) {
+      return { ok: false, code: 'unsupported-system',
+        error: 'sistema "' + (system || '?') + '" não tem netplay ' +
+          '(só SNES/NES) — transferência temporária recusada' };
+    }
+    if (!Number.isInteger(size) || size <= 0) {
+      return { ok: false, code: 'bad-meta',
+        error: 'host anunciou tamanho de jogo inválido (' + raw.size + ')' };
+    }
+    if (!isSha256Hex(sha256)) {
+      return { ok: false, code: 'bad-hash',
+        error: 'host não anunciou um SHA-256 válido do jogo — ' +
+          'sem hash não dá p/ conferir a transferência' };
+    }
+    var chunkBytes = Number(raw.chunkBytes) || GAME_CHUNK_BYTES;
+    chunkBytes = Math.max(16 * 1024, Math.min(256 * 1024,
+      Math.floor(chunkBytes)));
+    var meta = {
+      name: sanitizeGameName(raw.name),
+      system: system,
+      size: size,
+      sha256: sha256,
+      chunkBytes: chunkBytes,
+      chunkCount: Math.ceil(size / chunkBytes),
+      transferable: size <= GAME_TRANSFER_MAX_BYTES
+    };
+    return { ok: true, meta: meta, transferable: meta.transferable };
+  }
+  function makeGameMeta(input) {
+    input = input || {};
+    var bytes = input.bytes || null;
+    var checked = validateGameMeta({
+      name: input.name, system: input.system,
+      size: bytes ? bytes.length : input.size,
+      sha256: input.sha256 || (bytes ? sha256HexSync(bytes) : ''),
+      chunkBytes: input.chunkBytes
+    });
+    if (!checked.ok) {
+      var err = new Error(checked.error);
+      err.code = checked.code;
+      throw err;
+    }
+    return checked.meta;
+  }
+  function tooLargeText(meta) {
+    return 'o jogo do host ("' + meta.name + '", ' + formatMb(meta.size) +
+      ' MB) passa do limite de 50 MB p/ transferência temporária — ' +
+      'abra o mesmo arquivo local (SHA-256 ' + meta.sha256 + ') e entre de novo';
+  }
+
+  function encodeGameChunk(bytes, index, chunkBytes) {
+    chunkBytes = chunkBytes || GAME_CHUNK_BYTES;
+    var offset = index * chunkBytes;
+    if (index < 0 || offset >= bytes.length) {
+      var err = new Error('chunk ' + index + ' fora do jogo (' +
+        bytes.length + ' bytes)');
+      err.code = 'chunk-out-of-range';
+      throw err;
+    }
+    var payload = bytes.subarray(offset,
+      Math.min(bytes.length, offset + chunkBytes));
+    var out = new Uint8Array(GAME_CHUNK_HEADER_BYTES + payload.length);
+    out.set([0x4e, 0x47, 0x43, 0x31], 0); // 'NGC1'
+    var v = new DataView(out.buffer);
+    v.setUint32(4, index, true);
+    v.setUint32(8, offset, true);
+    out.set(payload, GAME_CHUNK_HEADER_BYTES);
+    return out;
+  }
+  function decodeGameChunk(bytes) {
+    if (!bytes || bytes.length <= GAME_CHUNK_HEADER_BYTES ||
+        bytes[0] !== 0x4e || bytes[1] !== 0x47 ||
+        bytes[2] !== 0x43 || bytes[3] !== 0x31) return null;
+    var v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return {
+      index: v.getUint32(4, true),
+      offset: v.getUint32(8, true),
+      payload: bytes.subarray(GAME_CHUNK_HEADER_BYTES)
+    };
+  }
+  function isGameChunk(bytes) { return decodeGameChunk(bytes) !== null; }
+
+  function transferProgress(direction, meta, doneBytes, startedAt, nowMs) {
+    var elapsed = Math.max(0, nowMs - startedAt);
+    var bps = elapsed > 0 ? doneBytes / (elapsed / 1000) : 0;
+    var percent = meta.size > 0
+      ? Math.min(100, Math.floor(doneBytes * 100 / meta.size)) : 100;
+    var p = {
+      direction: direction, // 'recebendo' | 'enviando'
+      name: meta.name, system: meta.system, sha256: meta.sha256,
+      bytes: doneBytes, totalBytes: meta.size,
+      mb: doneBytes / 1048576, totalMb: meta.size / 1048576,
+      percent: percent,
+      bytesPerSecond: bps, mbPerSecond: bps / 1048576,
+      etaSeconds: bps > 0 && doneBytes < meta.size
+        ? (meta.size - doneBytes) / bps : 0,
+      done: doneBytes >= meta.size
+    };
+    p.text = direction + ' jogo temporário "' + meta.name + '": ' +
+      formatMb(doneBytes) + '/' + formatMb(meta.size) + ' MB (' +
+      percent + '%)' +
+      (bps > 0 ? ' · ' + (bps / 1048576).toFixed(1).replace('.', ',') +
+        ' MB/s' : '');
+    return p;
+  }
+
+  /* Receptor: buffer único em memória, aceita fora de ordem e
+     duplicado (canal confiável ordena, mas não confia), recusa
+     chunk fora da faixa/tamanho errado. Só entrega após SHA-256. */
+  function GameReceiver(rawMeta, opts) {
+    opts = opts || {};
+    var checked = validateGameMeta(rawMeta);
+    if (!checked.ok) {
+      var err = new Error(checked.error);
+      err.code = checked.code;
+      throw err;
+    }
+    if (!checked.meta.transferable) {
+      var big = new Error(tooLargeText(checked.meta));
+      big.code = 'too-large';
+      throw big;
+    }
+    this.meta = checked.meta;
+    this.now = opts.now || function () { return Date.now(); };
+    this.buffer = new Uint8Array(this.meta.size);
+    this._seen = new Uint8Array(this.meta.chunkCount);
+    this.receivedBytes = 0;
+    this.receivedChunks = 0;
+    this.startedAt = this.now();
+  }
+  GameReceiver.prototype.progress = function () {
+    return transferProgress('recebendo', this.meta, this.receivedBytes,
+      this.startedAt, this.now());
+  };
+  GameReceiver.prototype.isComplete = function () {
+    return this.receivedChunks >= this.meta.chunkCount;
+  };
+  GameReceiver.prototype.accept = function (bytes) {
+    if (!this.buffer) {
+      var gone = new Error('recebimento já encerrado');
+      gone.code = 'receiver-closed';
+      throw gone;
+    }
+    var chunk = decodeGameChunk(bytes);
+    if (!chunk) {
+      var bad = new Error('chunk de jogo inválido (sem cabeçalho NGC1)');
+      bad.code = 'bad-chunk';
+      throw bad;
+    }
+    var expectedOffset = chunk.index * this.meta.chunkBytes;
+    var expectedLen = Math.min(this.meta.chunkBytes,
+      this.meta.size - expectedOffset);
+    if (chunk.index >= this.meta.chunkCount ||
+        chunk.offset !== expectedOffset || expectedLen <= 0 ||
+        chunk.payload.length !== expectedLen) {
+      var range = new Error('chunk ' + chunk.index + ' inválido p/ "' +
+        this.meta.name + '" (offset ' + chunk.offset + ', ' +
+        chunk.payload.length + ' bytes; esperado offset ' +
+        expectedOffset + ', ' + expectedLen + ' bytes)');
+      range.code = 'chunk-out-of-range';
+      throw range;
+    }
+    if (this._seen[chunk.index]) {
+      var dup = this.progress();
+      dup.duplicate = true;
+      return dup;
+    }
+    this._seen[chunk.index] = 1;
+    this.buffer.set(chunk.payload, chunk.offset);
+    this.receivedBytes += chunk.payload.length;
+    this.receivedChunks++;
+    return this.progress();
+  };
+  GameReceiver.prototype.verify = function () {
+    var self = this;
+    if (!this.isComplete()) {
+      var err = new Error('transferência incompleta: ' +
+        this.receivedChunks + '/' + this.meta.chunkCount + ' chunks');
+      err.code = 'incomplete';
+      return Promise.reject(err);
+    }
+    return sha256Hex(this.buffer).then(function (got) {
+      if (got !== self.meta.sha256) {
+        var mismatch = new Error('SHA-256 não confere: esperado ' +
+          self.meta.sha256 + ', recebido ' + got +
+          ' — jogo temporário descartado, nada foi aberto');
+        mismatch.code = 'hash-mismatch';
+        throw mismatch;
+      }
+      return got;
+    });
+  };
+  /* Entrega o buffer e solta a referência interna (sessão só). */
+  GameReceiver.prototype.takeBytes = function () {
+    var bytes = this.buffer;
+    this.buffer = null;
+    this._seen = null;
+    return bytes;
+  };
+  GameReceiver.prototype.abort = function () {
+    this.buffer = null;
+    this._seen = null;
+  };
+
+  /* Emissor com backpressure: não enfileira 50 MiB de uma vez no
+     DataChannel; espera bufferedAmount baixar (evento ou poll). */
+  function sendGameBytes(channel, bytes, rawMeta, opts) {
+    opts = opts || {};
+    var checked = validateGameMeta(rawMeta);
+    if (!checked.ok) {
+      var err = new Error(checked.error);
+      err.code = checked.code;
+      return Promise.reject(err);
+    }
+    var meta = checked.meta;
+    if (!meta.transferable) {
+      var big = new Error(tooLargeText(meta));
+      big.code = 'too-large';
+      return Promise.reject(big);
+    }
+    if (!bytes || bytes.length !== meta.size) {
+      var sizeErr = new Error('bytes do jogo (' +
+        (bytes ? bytes.length : 0) + ') não batem com o anunciado (' +
+        meta.size + ') — não envio');
+      sizeErr.code = 'size-mismatch';
+      return Promise.reject(sizeErr);
+    }
+    var now = opts.now || function () { return Date.now(); };
+    var onProgress = opts.onProgress || function () {};
+    var isCancelled = opts.isCancelled || function () { return false; };
+    var highWater = opts.highWaterBytes || 1024 * 1024;
+    var startedAt = now();
+    var sentBytes = 0;
+    try {
+      channel.bufferedAmountLowThreshold = Math.floor(highWater / 4);
+    } catch (e) { /* canal simulado/legado */ }
+    function waitDrain() {
+      return new Promise(function (resolve) {
+        var done = false;
+        function finish() {
+          if (done) return;
+          done = true;
+          try { channel.onbufferedamountlow = null; } catch (e) { /* ok */ }
+          resolve();
+        }
+        try { channel.onbufferedamountlow = finish; } catch (e) { /* ok */ }
+        (function poll() {
+          if (done) return;
+          if (isCancelled() || channel.readyState !== 'open' ||
+              (channel.bufferedAmount || 0) <= highWater / 4) {
+            finish();
+            return;
+          }
+          setTimeout(poll, 10);
+        })();
+      });
+    }
+    function step(index) {
+      if (isCancelled()) {
+        var cancelled = new Error('envio do jogo temporário cancelado');
+        cancelled.code = 'cancelled';
+        throw cancelled;
+      }
+      if (!channel || channel.readyState !== 'open') {
+        var closed = new Error('canal de jogo fechou durante o envio ' +
+          '(' + formatMb(sentBytes) + '/' + formatMb(meta.size) + ' MB)');
+        closed.code = 'channel-closed';
+        throw closed;
+      }
+      if (index >= meta.chunkCount) {
+        return transferProgress('enviando', meta, sentBytes, startedAt, now());
+      }
+      var chunk = encodeGameChunk(bytes, index, meta.chunkBytes);
+      channel.send(chunk);
+      sentBytes += chunk.length - GAME_CHUNK_HEADER_BYTES;
+      onProgress(transferProgress('enviando', meta, sentBytes,
+        startedAt, now()));
+      var next = function () { return step(index + 1); };
+      if ((channel.bufferedAmount || 0) > highWater) {
+        return waitDrain().then(next);
+      }
+      // Cede a thread de tempos em tempos (UI/progresso respiram).
+      if (index % 16 === 15) {
+        return new Promise(function (r) { setTimeout(r, 0); }).then(next);
+      }
+      return next();
+    }
+    return Promise.resolve().then(function () { return step(0); });
+  }
+
+  var ERROR_TEXT = {
+    '-1': 'pacote inválido/truncado',
+    '-2': 'input conflitante p/ o mesmo quadro (sessão quebrada)',
+    '-3': 'input longe demais à frente (peer disparado?)',
+    '-4': 'pacote de jogador inválido',
+    '-5': 'DESYNC: os estados divergiram (ROM/versão diferente?) — sessão parada'
+  };
+
+  function defaultRtcFactory(config) {
+    var RTC = global.RTCPeerConnection || global.webkitRTCPeerConnection;
+    if (!RTC) return null;
+    return new RTC(config);
+  }
+  function hasWebRtc() {
+    return !!(global.RTCPeerConnection || global.webkitRTCPeerConnection);
+  }
+
+  /* Navegador de salas (aba Netplay): lista ao vivo pelo websocket
+     de sinalização, sem entrar em sala nenhuma. */
+  function RoomBrowser(opts) {
+    opts = opts || {};
+    this.socketFactory = opts.socketFactory || function (url) { return new WebSocket(url); };
+    this.onRooms = opts.onRooms || function () {};
+    this.onStatus = opts.onStatus || function () {};
+    this.ws = null;
+    this.rooms = [];
+  }
+  RoomBrowser.prototype.connect = function (url) {
+    var self = this;
+    this.close();
+    if (!/^wss?:\/\//i.test(String(url || ''))) {
+      this.onStatus('error', 'endereço do servidor deve começar com ws:// ou wss://');
+      return false;
+    }
+    var ws;
+    try { ws = this.socketFactory(url); } catch (e) {
+      this.onStatus('error', 'não consegui abrir o websocket: ' + e.message);
+      return false;
+    }
+    this.ws = ws;
+    ws.onopen = function () {
+      self.onStatus('open', 'conectado ao servidor de salas');
+      ws.send(JSON.stringify({ t: 'list' }));
+    };
+    ws.onmessage = function (ev) {
+      if (typeof ev.data !== 'string') return;
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.t === 'rooms') {
+        self.rooms = msg.rooms || [];
+        self.onRooms(self.rooms);
+      } else if (msg.t === 'error') {
+        self.onStatus('error', 'servidor: ' + (msg.message || msg.code));
+      }
+    };
+    ws.onerror = function () {
+      self.onStatus('error', 'erro de conexão com o servidor de salas (ele está rodando? página https exige wss://)');
+    };
+    ws.onclose = function () {
+      if (self.ws === ws) self.onStatus('closed', 'lista de salas desconectada');
+    };
+    return true;
+  };
+  RoomBrowser.prototype.refresh = function () {
+    if (this.ws && this.ws.readyState === 1) {
+      this.ws.send(JSON.stringify({ t: 'list' }));
+      return true;
+    }
+    return false;
+  };
+  RoomBrowser.prototype.close = function () {
+    if (this.ws) {
+      var ws = this.ws;
+      this.ws = null;
+      ws.onclose = null; ws.onerror = null; ws.onmessage = null;
+      try { ws.close(); } catch (e) { /* ok */ }
+    }
+  };
+
+  /* Sessão de jogo P2P. opts:
+       core        adaptador direto (single-thread/testes), ou
+       coreProvider() adaptador direto resolvido na hora (guest sem
+                   jogo no single-thread: core só existe após abrir
+                   o jogo temporário recebido)
+       remoteCore  {prepare,hello,negotiate,begin,end,requestDelay}
+                   (worker; prepare -> {supported, gameHash})
+       onCorePacket(bytes)  pacote p/ o core remoto receber
+       onGameTransfer(progress|null) progresso MB/%/velocidade
+       onGameReceived(meta, bytes) -> Promise: app abre o jogo
+                   temporário SÓ em memória (sem persistir) e resolve
+                   quando o core já está com ele; aí a sessão confere
+                   o core e segue p/ o hello
+       onStatus(state,text), onStats(stats), onRooms(rooms)
+       socketFactory, rtcFactory (testes), now
+     cfg (connect): create/room/url/name/game/system/delay… +
+       hasLocalGame  true = SNES/NES aberto; false = sem jogo (guest
+                     pode receber temporário; host não cria sala);
+                     undefined = legado (infere do core)
+       localGame     {name,system,size,sha256,bytes?} do jogo aberto
+                     (bytes só em memória, p/ host enviar até 50 MiB) */
+  function NetplaySession(opts) {
+    opts = opts || {};
+    this.core = opts.core || null;
+    this.coreProvider = opts.coreProvider || null;
+    this.remoteCore = opts.remoteCore || null;
+    this.onCorePacket = opts.onCorePacket || function () {};
+    this.onGameTransfer = opts.onGameTransfer || function () {};
+    this.onGameReceived = opts.onGameReceived || null;
+    this.socketFactory = opts.socketFactory || function (url) { return new WebSocket(url); };
+    this.rtcFactory = opts.rtcFactory || defaultRtcFactory;
+    this._rtcInjected = !!opts.rtcFactory; // testes simulam RTC
+    this.onStatus = opts.onStatus || function () {};
+    this.onStats = opts.onStats || function () {};
+    this.now = opts.now || function () {
+      return (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    };
+    this.state = 'idle'; // idle|connecting|waiting|transferring|handshake|playing|error|closed
+    this.player = -1;
+    this.room = null;
+    this.transport = null; // p2p|relay-fallback|relay-legacy
+    this.fallbackReason = '';
+    this.delayMode = 'auto';
+    this.manualDelay = 2;
+    this.controller = new AdaptiveDelayController({ initial: 2 });
+    this.peers = new Map(); // player -> peer link/stats
+    this.ws = null;
+    this._cfg = null;
+    this._helloSent = false;
+    this._remoteHello = null;
+    this._negotiatedDelay = 0;
+    this._pingTimer = null;
+    this._heartbeatTimer = null;
+    this._p2pTimer = null;
+    this._statsAt = 0;
+    this._sentPackets = []; // anel p/ resend (frame -> bytes)
+    this._coreStats = null;
+    this._lastStalls = 0;
+    this._gameHash = '';
+    // Transferência temporária (só memória; limpa no disconnect).
+    this._localGame = null;      // meta (+bytes) do jogo local
+    this._hasLocalGame = undefined;
+    this._remoteGameMeta = null; // meta anunciada pelo host
+    this._gameReady = false;     // mesmo jogo confirmado dos 2 lados
+    this._gameState = 'idle';    // idle|waiting-meta|receiving|verifying|sending|ready|blocked|error
+    this._receiver = null;
+    this._transfer = null;       // último progresso (MB/%/velocidade)
+    this._transferAt = 0;
+    this._metaTimer = null;
+    this._sendingGame = false;
+    this._pendingGameRequest = null; // peer aguardando canal 'game'
+    this._receivedTemporary = false;
+  }
+
+  NetplaySession.prototype._core = function () {
+    if (this.core) return this.core;
+    if (this.coreProvider) {
+      try { return this.coreProvider() || null; } catch (e) { return null; }
+    }
+    return null;
+  };
+  /* Guest que ainda precisa do jogo do host p/ poder dar hello:
+     sem jogo local, ou com hash diferente do anunciado. */
+  NetplaySession.prototype._needsRemoteGame = function () {
+    if (this._gameReady || this.player === 0) return false;
+    if (this._hasLocalGame === false) return true;
+    if (this._remoteGameMeta && this._localGame &&
+        this._localGame.sha256 !== this._remoteGameMeta.sha256) return true;
+    return false;
+  };
+  /* Guest com jogo local conhecido espera o anúncio do host antes
+     do hello (senão o hello de jogo diferente mata a sessão antes
+     da transferência poder corrigir). Host antigo sem anúncio:
+     timeout libera o hello legado (ver _startMetaTimer). */
+  NetplaySession.prototype._waitingGameMeta = function () {
+    return this.player > 0 && !this._gameReady && !this._remoteGameMeta &&
+      !!this._localGame && this._hasLocalGame === true;
+  };
+
+  NetplaySession.prototype._status = function (state, text) {
+    this.state = state;
+    this.onStatus(state, text);
+  };
+  NetplaySession.prototype.currentDelay = function () {
+    return this.delayMode === 'manual' ? clampDelay(this.manualDelay)
+      : this.controller.current;
+  };
+  NetplaySession.prototype.wantedDelay = function () { return this.currentDelay(); };
+
+  NetplaySession.prototype.connect = function (cfg) {
+    var self = this;
+    this.disconnect(true);
+    cfg = cfg || {};
+    this._cfg = cfg;
+    this.delayMode = cfg.delayMode === 'manual' ? 'manual' : 'auto';
+    this.manualDelay = clampDelay(cfg.manualDelay || 2);
+    this.controller = new AdaptiveDelayController({
+      initial: this.delayMode === 'manual' ? this.manualDelay : 2
+    });
+    this.checkFramebuffer = !!cfg.checkFramebuffer;
+    this._hasLocalGame = cfg.hasLocalGame;
+    this._localGame = null;
+    if (cfg.localGame) {
+      var checkedLocal = validateGameMeta(cfg.localGame);
+      if (checkedLocal.ok) {
+        this._localGame = Object.assign({}, checkedLocal.meta,
+          { bytes: cfg.localGame.bytes || null });
+      }
+    }
+    this._remoteGameMeta = null;
+    this._gameReady = false;
+    this._gameState = 'idle';
+    this._receivedTemporary = false;
+    if (cfg.create && this._hasLocalGame === false) {
+      this._status('error', 'p/ criar sala abra um jogo SNES/NES primeiro — ' +
+        'sem jogo dá p/ entrar numa sala da lista e receber o jogo ' +
+        'temporário do host (até 50 MB)');
+      return false;
+    }
+    var url = String(cfg.url || '').trim();
+    if (!/^wss?:\/\//i.test(url)) {
+      this._status('error', 'endereço do servidor deve começar com ws:// ou wss://');
+      return false;
+    }
+    if (!cfg.create && !/^[A-Za-z0-9_-]{1,32}$/.test(String(cfg.room || ''))) {
+      this._status('error', 'código da sala: 1-32 letras/números/-/_');
+      return false;
+    }
+    this._status('connecting', 'conectando no servidor de salas…');
+    var guestWithoutGame = !cfg.create && this._hasLocalGame === false;
+    var prepare = guestWithoutGame
+      ? Promise.resolve({ supported: true, gameHash: '', pendingGame: true })
+      : this._prepareCore();
+    prepare.then(function (prep) {
+      if (self.state !== 'connecting') return;
+      if (!prep.supported) {
+        self._status('error', 'netplay só em SNES/NES: abra um jogo SNES/NES ' +
+          'p/ criar sala, ou entre sem jogo numa sala da lista p/ receber ' +
+          'o jogo temporário do host (até 50 MB)');
+        return;
+      }
+      self._gameHash = prep.gameHash || '';
+      self._openSignaling(url, cfg);
+    }).catch(function (e) {
+      self._status('error', 'netplay indisponível: ' + e.message);
+    });
+    return true;
+  };
+
+  NetplaySession.prototype._prepareCore = function () {
+    if (this.remoteCore) return this.remoteCore.prepare();
+    var core = this._core();
+    if (!core) return Promise.resolve({ supported: false, gameHash: '' });
+    return Promise.resolve({
+      supported: core.supported(),
+      gameHash: core.gameHashHex ? core.gameHashHex() : ''
+    });
+  };
+  NetplaySession.prototype._coreHello = function (delay) {
+    if (this.remoteCore) return this.remoteCore.hello(delay, this.checkFramebuffer);
+    var core = this._core();
+    if (!core) return Promise.reject(new Error('core sem jogo aberto'));
+    return Promise.resolve(core.hello(delay, this.checkFramebuffer));
+  };
+  NetplaySession.prototype._coreNegotiate = function (bytes, delay) {
+    if (this.remoteCore) return this.remoteCore.negotiate(bytes, delay, this.checkFramebuffer);
+    var core = this._core();
+    if (!core) return Promise.reject(new Error('core sem jogo aberto'));
+    return Promise.resolve(core.negotiate(bytes, delay, this.checkFramebuffer));
+  };
+  NetplaySession.prototype._coreBegin = function (player, delay) {
+    // Adaptativo do CORE desligado: quem manda é o controlador JS
+    // (RTT/jitter/perda/stall do DataChannel) via requestDelay —
+    // dois adaptativos brigando oscilariam o delay.
+    if (this.remoteCore) return this.remoteCore.begin(player, delay, this.checkFramebuffer);
+    var core = this._core();
+    if (!core) return Promise.reject(new Error('core sem jogo aberto'));
+    return Promise.resolve(core.begin(player, delay, false, this.checkFramebuffer));
+  };
+  NetplaySession.prototype._coreEnd = function () {
+    try {
+      if (this.remoteCore) this.remoteCore.end();
+      else if (this._core()) this._core().end();
+    } catch (e) { /* já fechado */ }
+  };
+  NetplaySession.prototype._coreRequestDelay = function (frames) {
+    try {
+      if (this.remoteCore) this.remoteCore.requestDelay(frames);
+      else if (this._core()) this._core().requestManualDelay(frames);
+    } catch (e) { /* core fechou */ }
+  };
+
+  NetplaySession.prototype._openSignaling = function (url, cfg) {
+    var self = this;
+    var ws;
+    try { ws = this.socketFactory(url); } catch (e) {
+      this._status('error', 'não consegui abrir o websocket: ' + e.message);
+      return;
+    }
+    this.ws = ws;
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = function () {
+      var base = {
+        p2p: true,
+        name: cfg.name || '',
+        game: cfg.game || '',
+        system: cfg.system || '',
+        delayMode: self.delayMode,
+        delay: self.currentDelay(),
+        // Transferência temporária: host anuncia metadados+SHA-256
+        // (sem bytes); guest declara se já tem jogo / aceita receber.
+        gameTransfer: self._localGame ? {
+          name: self._localGame.name, system: self._localGame.system,
+          size: self._localGame.size, sha256: self._localGame.sha256,
+          chunkBytes: self._localGame.chunkBytes,
+          transferable: self._localGame.transferable
+        } : null,
+        hasLocalGame: self._hasLocalGame,
+        acceptsGameTransfer: true
+      };
+      if (cfg.create) {
+        ws.send(JSON.stringify(Object.assign({ t: 'create', room: cfg.room || undefined,
+          host: cfg.name || '', maxPlayers: 2 }, base)));
+      } else {
+        ws.send(JSON.stringify(Object.assign({ t: 'join', room: cfg.room,
+          createIfMissing: !!cfg.createIfMissing }, base)));
+      }
+      self._startHeartbeat();
+    };
+    ws.onmessage = function (ev) { self._onSignaling(ev.data); };
+    ws.onerror = function () {
+      if (self.state !== 'error' && self.state !== 'playing') {
+        self._status('error', 'erro de conexão com o servidor de salas (ele está rodando? ws:// exige página http/local; no Pages use wss://)');
+      }
+    };
+    ws.onclose = function () {
+      self._stopTimers();
+      if (self.state === 'playing' && self.transport === 'p2p') {
+        // Sinalização caiu mas o DataChannel segue: jogo continua
+        // P2P; só a sala some da lista. Declarado, sem parar.
+        self._status('playing', 'servidor de salas caiu — jogo segue P2P direto com o outro jogador');
+        return;
+      }
+      if (['playing', 'handshake', 'waiting', 'transferring'].includes(self.state)) {
+        self._status('closed', 'conexão de netplay fechada — jogo segue local (sem sincronia)');
+        self._coreEnd();
+      } else if (self.state === 'connecting') {
+        self._status('error', 'servidor recusou/fechou a conexão (endereço errado?)');
+      }
+    };
+  };
+
+  NetplaySession.prototype._startHeartbeat = function () {
+    var self = this;
+    this._stopHeartbeat();
+    this._heartbeatTimer = setInterval(function () {
+      if (self.ws && self.ws.readyState === 1) {
+        self.ws.send(JSON.stringify({ t: 'heartbeat' }));
+      }
+    }, 15000);
+  };
+  NetplaySession.prototype._stopHeartbeat = function () {
+    if (this._heartbeatTimer) { clearInterval(this._heartbeatTimer); this._heartbeatTimer = null; }
+  };
+  NetplaySession.prototype._stopTimers = function () {
+    this._stopHeartbeat();
+    if (this._pingTimer) { clearInterval(this._pingTimer); this._pingTimer = null; }
+    if (this._p2pTimer) { clearTimeout(this._p2pTimer); this._p2pTimer = null; }
+    if (this._metaTimer) { clearTimeout(this._metaTimer); this._metaTimer = null; }
+  };
+
+  NetplaySession.prototype._onSignaling = function (data) {
+    if (typeof data !== 'string') {
+      // Binário pelo websocket = fallback/legado (inputs/hello).
+      var bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      this._onPeerBytes(this._otherPlayer(), bytes);
+      return;
+    }
+    var msg;
+    try { msg = JSON.parse(data); } catch (e) { return; }
+    switch (msg.t) {
+      case 'joined': {
+        this.player = msg.player | 0;
+        this.room = msg.room || null;
+        this.transport = (this.room && this.room.transport) || 'p2p';
+        if (msg.iceServers && msg.iceServers.length) this._serverIce = msg.iceServers;
+        var names = (this.room && this.room.playerNames) || [];
+        names.forEach((name, i) => {
+          if (i !== this.player) this._ensurePeer(i, name);
+        });
+        if (this.player === 0 && this._hasLocalGame === false) {
+          this._failGame('você entrou como host sem jogo aberto — ' +
+            'abra um jogo SNES/NES p/ criar sala, ou entre numa sala ' +
+            'existente da lista p/ receber o jogo temporário');
+          return;
+        }
+        // Se o servidor já listar os metadados do host, o bloqueio
+        // de >50 MB aparece antes mesmo do P2P fechar.
+        var roomMeta = this._roomGameMeta(this.room);
+        if (roomMeta && this.player > 0 && this._needsRemoteGame() &&
+            !(this._localGame &&
+              this._localGame.sha256 === roomMeta.sha256)) {
+          this._remoteGameMeta = roomMeta;
+          if (!roomMeta.transferable) {
+            this._gameState = 'blocked';
+            this._failGame(tooLargeText(roomMeta));
+            return;
+          }
+        }
+        if (this.room && this.room.players >= this.room.maxPlayers) {
+          this._status('handshake', 'sala cheia — abrindo conexão P2P…');
+          this._startPeerLinks();
+        } else {
+          this._status('waiting', 'sala ' + (this.room ? this.room.id : '') +
+            ' criada/aberta como jogador ' + (this.player + 1) +
+            ' — ela aparece na aba Netplay; esperando o outro jogador entrar…');
+        }
+        this._emitStats(true);
+        break;
+      }
+      case 'peer-joined': {
+        this._ensurePeer(msg.player, msg.name);
+        if (msg.room) this.room = msg.room;
+        this._status('handshake', (msg.name || 'Jogador ' + (msg.player + 1)) +
+          ' entrou — abrindo conexão P2P (DataChannel)…');
+        this._startPeerLinks();
+        break;
+      }
+      case 'peer': // legado
+        break;
+      case 'peer-left': {
+        this._stopTimers();
+        this._coreEnd();
+        if (this.state !== 'error') {
+          this._status('closed', 'o outro jogador saiu — netplay encerrado, jogo segue local');
+        }
+        break;
+      }
+      case 'room-closed': {
+        if (this.state !== 'playing' && this.state !== 'error') {
+          this._status('closed', 'sala fechada (' + (msg.reason || 'host saiu') + ') — jogo segue local');
+          this._coreEnd();
+        }
+        break;
+      }
+      case 'signal': {
+        this._onSignal(msg.from, msg.data);
+        break;
+      }
+      case 'transport': {
+        this.transport = msg.transport;
+        this.fallbackReason = msg.reason || '';
+        if (this.transport !== 'p2p') {
+          if (this._needsRemoteGame() && this.state !== 'playing') {
+            // Jogo temporário só vai P2P (websocket é só sinalização).
+            var meta = this._remoteGameMeta;
+            this._failGame('P2P não fechou (' + this.fallbackReason +
+              ') e o jogo temporário só transfere P2P — abra o mesmo ' +
+              'arquivo local' + (meta
+                ? ' ("' + meta.name + '", SHA-256 ' + meta.sha256 + ')'
+                : ' do host') + ' e entre de novo');
+            return;
+          }
+          this._status(this.state === 'playing' ? 'playing' : 'handshake',
+            'P2P não fechou (' + this.fallbackReason + ') — usando relay do servidor (fallback declarado, mais latência)');
+          this._maybeHandshake();
+        }
+        this._emitStats(true);
+        break;
+      }
+      case 'error': {
+        this._status('error', 'servidor: ' + (msg.message || msg.code || 'erro'));
+        break;
+      }
+      case 'ping': // fallback/legado: ping relayado
+        if (this.ws) this.ws.send(JSON.stringify({ t: 'pong', id: msg.id, ts: msg.ts }));
+        break;
+      case 'pong':
+        this._onPong(this._otherPlayer(), msg);
+        break;
+      case 'ctl':
+        this._onCtl(this._otherPlayer(), msg);
+        break;
+      default:
+        break;
+    }
+  };
+
+  NetplaySession.prototype._otherPlayer = function () {
+    for (var p of this.peers.keys()) return p;
+    return this.player === 0 ? 1 : 0;
+  };
+
+  NetplaySession.prototype._ensurePeer = function (player, name) {
+    var peer = this.peers.get(player);
+    if (!peer) {
+      peer = {
+        player: player, name: name || '', pc: null, ctl: null, inputs: null,
+        game: null, metaSent: false,
+        rttMs: null, jitterMs: 0, lossRatio: 0,
+        pingSeq: 0, pingSent: new Map(), pingLost: 0, pingTotal: 0,
+        nextRemoteFrame: null, gapPackets: 0, totalPackets: 0,
+        lastResendAt: 0, helloSent: false
+      };
+      this.peers.set(player, peer);
+    }
+    if (name) peer.name = name;
+    return peer;
+  };
+
+  NetplaySession.prototype._iceServers = function () {
+    var cfg = this._cfg || {};
+    if (cfg.iceServers && cfg.iceServers.length) return cfg.iceServers;
+    if (this._serverIce && this._serverIce.length) return this._serverIce;
+    var servers = DEFAULT_ICE_SERVERS.slice();
+    if (cfg.turn && cfg.turn.urls) {
+      servers.push({ urls: cfg.turn.urls, username: cfg.turn.username || '',
+        credential: cfg.turn.credential || '' });
+    }
+    return servers;
+  };
+
+  /* Abre o DataChannel com cada peer. Quem tem o menor nº de
+     jogador oferece (evita glare); o outro responde. Sem WebRTC
+     ou ICE que não fecha no prazo -> fallback declarado. */
+  NetplaySession.prototype._startPeerLinks = function () {
+    var self = this;
+    if (this.transport !== 'p2p') { this._maybeHandshake(); return; }
+    if (!hasWebRtc() && !this._rtcInjected) {
+      this._requestFallback('este navegador não tem WebRTC (ex.: Safari antigo)');
+      return;
+    }
+    this.peers.forEach(function (peer) {
+      if (peer.pc) return;
+      var pc;
+      try {
+        pc = self.rtcFactory({ iceServers: self._iceServers() });
+      } catch (e) { pc = null; }
+      if (!pc) {
+        self._requestFallback('WebRTC indisponível neste navegador');
+        return;
+      }
+      peer.pc = pc;
+      pc.onicecandidate = function (ev) {
+        if (ev && ev.candidate) {
+          self._sendSignal(peer.player, { kind: 'ice', candidate: ev.candidate });
+        }
+      };
+      pc.ondatachannel = function (ev) { self._wireChannel(peer, ev.channel); };
+      pc.onconnectionstatechange = function () {
+        if (pc.connectionState === 'failed') {
+          self._requestFallback('ICE falhou (NAT restrito sem servidor TURN)');
+        } else if (pc.connectionState === 'disconnected' && self.state === 'playing') {
+          self._status('playing', 'conexão P2P oscilando (disconnected) — lockstep segura nos stalls');
+        }
+      };
+      if (self.player < peer.player) {
+        // ctl confiável + game confiável (jogo temporário, separado
+        // dos inputs) + inputs sem retransmissão/ordem.
+        self._wireChannel(peer, pc.createDataChannel('ctl', { ordered: true }));
+        self._wireChannel(peer, pc.createDataChannel('game', { ordered: true }));
+        self._wireChannel(peer, pc.createDataChannel('inputs',
+          { ordered: false, maxRetransmits: 0 }));
+        Promise.resolve(pc.createOffer()).then(function (offer) {
+          return pc.setLocalDescription(offer).then(function () {
+            self._sendSignal(peer.player, { kind: 'offer', sdp: pc.localDescription || offer });
+          });
+        }).catch(function (e) {
+          self._requestFallback('falha ao criar oferta WebRTC: ' + e.message);
+        });
+      }
+    });
+    // Prazo p/ o P2P fechar; estourou -> fallback declarado.
+    if (this._p2pTimer) clearTimeout(this._p2pTimer);
+    var timeout = (this._cfg && this._cfg.p2pTimeoutMs) || 12000;
+    this._p2pTimer = setTimeout(function () {
+      if (self.transport === 'p2p' && self.state !== 'playing' && !self._channelsReady()) {
+        self._requestFallback('P2P não conectou em ' + Math.round(timeout / 1000) +
+          's (NAT/firewall; configure um TURN p/ esses casos)');
+      }
+    }, timeout);
+  };
+
+  NetplaySession.prototype._wireChannel = function (peer, channel) {
+    var self = this;
+    if (!channel) return;
+    channel.binaryType = 'arraybuffer';
+    if (channel.label === 'ctl') peer.ctl = channel;
+    else if (channel.label === 'inputs') peer.inputs = channel;
+    else if (channel.label === 'game') peer.game = channel;
+    channel.onopen = function () {
+      if (channel.label === 'ctl') self._announceGameMeta(peer);
+      if (channel.label === 'game' && self._pendingGameRequest === peer) {
+        self._pendingGameRequest = null;
+        self._sendGameToPeer(peer);
+      }
+      self._maybeHandshake();
+    };
+    channel.onmessage = function (ev) {
+      if (typeof ev.data === 'string') {
+        var msg;
+        try { msg = JSON.parse(ev.data); } catch (e) { return; }
+        if (msg.t === 'ping') {
+          self._sendToPeer(peer, 'inputs', JSON.stringify({ t: 'pong', id: msg.id, ts: msg.ts }));
+        } else if (msg.t === 'pong') {
+          self._onPong(peer.player, msg);
+        } else {
+          self._onCtl(peer.player, msg);
+        }
+      } else {
+        var bytes = ev.data instanceof Uint8Array ? ev.data : new Uint8Array(ev.data);
+        if (channel.label === 'game') self._onGameChunk(peer.player, bytes);
+        else self._onPeerBytes(peer.player, bytes);
+      }
+    };
+    channel.onclose = function () {
+      if (channel.label === 'game' && self._gameState === 'receiving') {
+        self._failGame('canal de transferência fechou no meio do jogo ' +
+          'temporário — entre de novo p/ tentar outra vez');
+        return;
+      }
+      if (self.state === 'playing' && self.transport === 'p2p') {
+        self._status('closed', 'canal P2P fechou — netplay encerrado, jogo segue local');
+        self._coreEnd();
+      }
+    };
+  };
+
+  NetplaySession.prototype._channelsReady = function () {
+    var ready = true;
+    this.peers.forEach(function (peer) {
+      if (!peer.ctl || peer.ctl.readyState !== 'open' ||
+          !peer.inputs || peer.inputs.readyState !== 'open') ready = false;
+    });
+    return ready && this.peers.size > 0;
+  };
+
+  NetplaySession.prototype._sendSignal = function (to, data) {
+    if (this.ws && this.ws.readyState === 1) {
+      this.ws.send(JSON.stringify({ t: 'signal', to: to, data: data }));
+    }
+  };
+
+  NetplaySession.prototype._onSignal = function (from, data) {
+    var self = this;
+    var peer = this._ensurePeer(from, '');
+    if (!peer.pc) {
+      // Responder: cria o PC ao receber a oferta.
+      this.transport = this.transport || 'p2p';
+      var pc;
+      try { pc = this.rtcFactory({ iceServers: this._iceServers() }); } catch (e) { pc = null; }
+      if (!pc) { this._requestFallback('WebRTC indisponível neste navegador'); return; }
+      peer.pc = pc;
+      pc.onicecandidate = function (ev) {
+        if (ev && ev.candidate) self._sendSignal(from, { kind: 'ice', candidate: ev.candidate });
+      };
+      pc.ondatachannel = function (ev) { self._wireChannel(peer, ev.channel); };
+      pc.onconnectionstatechange = function () {
+        if (pc.connectionState === 'failed') {
+          self._requestFallback('ICE falhou (NAT restrito sem servidor TURN)');
+        }
+      };
+    }
+    var pc2 = peer.pc;
+    if (data.kind === 'offer') {
+      Promise.resolve(pc2.setRemoteDescription(data.sdp)).then(function () {
+        return pc2.createAnswer();
+      }).then(function (answer) {
+        return pc2.setLocalDescription(answer).then(function () {
+          self._sendSignal(from, { kind: 'answer', sdp: pc2.localDescription || answer });
+        });
+      }).catch(function (e) {
+        self._requestFallback('falha na negociação WebRTC: ' + e.message);
+      });
+    } else if (data.kind === 'answer') {
+      Promise.resolve(pc2.setRemoteDescription(data.sdp)).catch(function () { /* glare */ });
+    } else if (data.kind === 'ice' && data.candidate) {
+      Promise.resolve(pc2.addIceCandidate(data.candidate)).catch(function () { /* tardio */ });
+    }
+  };
+
+  NetplaySession.prototype._requestFallback = function (reason) {
+    if (this.transport !== 'p2p') return;
+    this.fallbackReason = reason;
+    if (this._p2pTimer) { clearTimeout(this._p2pTimer); this._p2pTimer = null; }
+    if (this.ws && this.ws.readyState === 1) {
+      this.ws.send(JSON.stringify({ t: 'fallback', reason: reason }));
+      // O servidor confirma com {t:'transport'} p/ os dois lados;
+      // até lá não manda input pelo websocket.
+      this._status('handshake', 'P2P falhou (' + reason + ') — pedindo fallback relay ao servidor…');
+    } else {
+      this._status('error', 'P2P falhou (' + reason + ') e o servidor de salas não está acessível p/ fallback');
+    }
+  };
+
+  /* Envia p/ um peer: DataChannel no P2P; websocket só no
+     fallback/legado declarado. kind: 'ctl'|'inputs'. */
+  NetplaySession.prototype._sendToPeer = function (peer, kind, data) {
+    if (kind === 'game' && this.transport !== 'p2p') return false;
+    if (this.transport === 'p2p') {
+      var ch = kind === 'ctl' ? peer.ctl
+        : kind === 'game' ? peer.game : peer.inputs;
+      if (ch && ch.readyState === 'open') { ch.send(data); return true; }
+      return false;
+    }
+    if (this.ws && this.ws.readyState === 1) { this.ws.send(data); return true; }
+    return false;
+  };
+  NetplaySession.prototype._broadcastCtl = function (obj) {
+    var text = JSON.stringify(obj);
+    var self = this;
+    this.peers.forEach(function (peer) { self._sendToPeer(peer, 'ctl', text); });
+  };
+
+  /* ---------- transferência temporária do jogo ---------- */
+
+  /* Metadados que o servidor (futuro) pode listar na sala. */
+  NetplaySession.prototype._roomGameMeta = function (room) {
+    if (!room) return null;
+    var raw = room.gameTransfer || room.gameMeta || null;
+    if (!raw && room.gameSha256) {
+      raw = { name: room.game, system: room.system,
+        size: room.gameSize, sha256: room.gameSha256 };
+    }
+    if (!raw) return null;
+    var checked = validateGameMeta(raw);
+    return checked.ok ? checked.meta : null;
+  };
+
+  NetplaySession.prototype._announceGameMeta = function (peer) {
+    if (this.player !== 0 || !this._localGame || peer.metaSent) return;
+    var meta = this._localGame;
+    var sent = this._sendToPeer(peer, 'ctl', JSON.stringify({
+      t: 'ctl', kind: 'game-meta',
+      meta: { name: meta.name, system: meta.system, size: meta.size,
+        sha256: meta.sha256, chunkBytes: meta.chunkBytes,
+        transferable: meta.transferable }
+    }));
+    if (sent) peer.metaSent = true;
+  };
+
+  NetplaySession.prototype._emitTransfer = function (progress, force) {
+    this._transfer = progress;
+    var nowMs = this.now();
+    if (!force && progress && !progress.done &&
+        nowMs - this._transferAt < 100) return;
+    this._transferAt = nowMs;
+    try { this.onGameTransfer(progress); } catch (e) { /* UI */ }
+    if (progress && this.state !== 'playing') {
+      this._status('transferring', progress.text +
+        ' (só nesta sessão, nada fica salvo)');
+    }
+    this._emitStats(false);
+  };
+
+  /* Erro claro de transferência: avisa o peer (se der), encerra a
+     sessão e mantém o texto do erro na tela. */
+  NetplaySession.prototype._failGame = function (text, notify) {
+    if (this._gameState !== 'error') this._gameState = 'error';
+    if (notify) {
+      this._broadcastCtl({ t: 'ctl', kind: notify.kind || 'game-error',
+        code: notify.code || 'error', message: text });
+    }
+    if (this._receiver) { this._receiver.abort(); this._receiver = null; }
+    this._transfer = null;
+    try { this.onGameTransfer(null); } catch (e) { /* UI */ }
+    this.disconnect(true);
+    this._status('error', text);
+    this._emitStats(true);
+  };
+
+  NetplaySession.prototype._startMetaTimer = function () {
+    var self = this;
+    if (this._metaTimer || this._remoteGameMeta || this._gameReady) return;
+    if (!this._needsRemoteGame() && !this._waitingGameMeta()) return;
+    this._gameState = 'waiting-meta';
+    var timeout = (this._cfg && this._cfg.gameMetaTimeoutMs) || 3000;
+    this._metaTimer = setTimeout(function () {
+      self._metaTimer = null;
+      if (self._remoteGameMeta || self._gameReady ||
+          self.state === 'playing' || self.state === 'error') return;
+      if (self._needsRemoteGame()) {
+        self._failGame('o host não anunciou o jogo (cliente antigo ou ' +
+          'sem jogo aberto?) — sem metadados+SHA-256 não dá p/ receber ' +
+          'o jogo temporário; abra o mesmo jogo SNES/NES localmente e ' +
+          'entre de novo');
+      } else {
+        // Guest com jogo + host antigo: segue o hello legado.
+        self._gameState = 'idle';
+        self._maybeHandshake();
+      }
+    }, timeout);
+  };
+
+  /* Guest recebe o anúncio do host e decide: mesmo hash = pronto;
+     >50 MiB = bloqueia pedindo arquivo local; senão pede chunks. */
+  NetplaySession.prototype._onGameMeta = function (from, rawMeta) {
+    if (this.player === 0) return; // host não recebe anúncio
+    var checked = validateGameMeta(rawMeta);
+    if (!checked.ok) {
+      this._failGame(checked.error,
+        { kind: 'game-error', code: checked.code });
+      return;
+    }
+    var meta = checked.meta;
+    if (this._remoteGameMeta &&
+        this._remoteGameMeta.sha256 === meta.sha256 &&
+        (this._gameState === 'receiving' || this._gameReady)) return;
+    this._remoteGameMeta = meta;
+    if (this._metaTimer) { clearTimeout(this._metaTimer); this._metaTimer = null; }
+    if (this._localGame && this._localGame.sha256 === meta.sha256) {
+      this._gameReady = true;
+      this._gameState = 'ready';
+      this._broadcastCtl({ t: 'ctl', kind: 'game-ready',
+        sha256: meta.sha256, temporary: false });
+      this._status('handshake', 'mesmo jogo confirmado pelo SHA-256 (' +
+        meta.name + ', ' + formatMb(meta.size) + ' MB) — sincronizando…');
+      this._maybeHandshake();
+      this._maybeStart();
+      return;
+    }
+    if (!meta.transferable) {
+      this._gameState = 'blocked';
+      this._failGame(tooLargeText(meta),
+        { kind: 'game-blocked', code: 'too-large' });
+      return;
+    }
+    if (this.transport !== 'p2p') {
+      this._failGame('o jogo temporário só transfere P2P (DataChannel) ' +
+        'e esta sessão caiu p/ relay — abra o mesmo arquivo local ("' +
+        meta.name + '", SHA-256 ' + meta.sha256 + ') e entre de novo',
+        { kind: 'game-blocked', code: 'relay-no-transfer' });
+      return;
+    }
+    if (!this.onGameReceived) {
+      this._failGame('este cliente não sabe abrir jogo temporário — ' +
+        'abra o mesmo arquivo local ("' + meta.name + '", SHA-256 ' +
+        meta.sha256 + ') e entre de novo',
+        { kind: 'game-blocked', code: 'no-receiver' });
+      return;
+    }
+    var peer = this.peers.get(from) || this._ensurePeer(from, '');
+    try {
+      this._receiver = new GameReceiver(meta, {
+        now: this.now.bind(this)
+      });
+    } catch (e) {
+      this._failGame(e.message, { kind: 'game-blocked', code: e.code });
+      return;
+    }
+    this._gameState = 'receiving';
+    this._emitTransfer(this._receiver.progress(), true);
+    this._sendToPeer(peer, 'ctl', JSON.stringify({
+      t: 'ctl', kind: 'game-request', sha256: meta.sha256
+    }));
+  };
+
+  NetplaySession.prototype._onGameChunk = function (from, bytes) {
+    if (!this._receiver || this._gameState !== 'receiving') return;
+    var progress;
+    try {
+      progress = this._receiver.accept(bytes);
+    } catch (e) {
+      this._failGame('transferência do jogo temporário falhou: ' +
+        e.message + ' — entre de novo p/ tentar outra vez',
+        { kind: 'game-error', code: e.code || 'bad-chunk' });
+      return;
+    }
+    this._emitTransfer(progress, progress.done);
+    if (this._receiver.isComplete()) this._finishReceiving(from);
+  };
+
+  NetplaySession.prototype._finishReceiving = function (from) {
+    var self = this;
+    var receiver = this._receiver;
+    var meta = this._remoteGameMeta;
+    this._gameState = 'verifying';
+    this._status('transferring', 'jogo temporário recebido (' +
+      formatMb(meta.size) + ' MB) — conferindo SHA-256…');
+    receiver.verify().then(function () {
+      var bytes = receiver.takeBytes();
+      self._receiver = null;
+      return Promise.resolve(self.onGameReceived(
+        Object.assign({}, meta, { temporary: true }), bytes)
+      ).then(function () {
+        bytes = null; // app/core já copiaram; solta a referência
+        self._receivedTemporary = true;
+        self._hasLocalGame = true;
+        self._localGame = Object.assign({}, meta, { bytes: null });
+        return self._prepareCore();
+      });
+    }).then(function (prep) {
+      if (self.state === 'error' || self.state === 'closed') return;
+      if (!prep.supported) {
+        self._failGame('o jogo temporário abriu mas o core não aceita ' +
+          'netplay nele (só SNES/NES) — sessão encerrada',
+          { kind: 'game-error', code: 'unsupported-core' });
+        return;
+      }
+      self._gameHash = prep.gameHash || self._gameHash;
+      self._gameReady = true;
+      self._gameState = 'ready';
+      self._transfer = null;
+      try { self.onGameTransfer(null); } catch (e) { /* UI */ }
+      self._broadcastCtl({ t: 'ctl', kind: 'game-ready',
+        sha256: meta.sha256, temporary: true });
+      self._status('handshake', 'jogo temporário "' + meta.name +
+        '" conferido (SHA-256 ok) e aberto só nesta sessão — ' +
+        'sincronizando…');
+      self._maybeHandshake();
+      self._maybeStart();
+    }).catch(function (e) {
+      if (self._receiver) { self._receiver.abort(); self._receiver = null; }
+      self._failGame('jogo temporário recusado: ' + e.message,
+        { kind: 'game-error', code: e.code || 'receive-failed' });
+    });
+  };
+
+  /* Host atende o pedido do guest (bloqueios repetidos aqui:
+     guest modificado não força envio >50 MiB nem pelo relay). */
+  NetplaySession.prototype._onGameRequest = function (from, msg) {
+    var peer = this.peers.get(from);
+    if (!peer || this.player !== 0) return;
+    var meta = this._localGame;
+    if (!meta) {
+      this._sendToPeer(peer, 'ctl', JSON.stringify({ t: 'ctl',
+        kind: 'game-error', code: 'no-game',
+        message: 'host sem jogo aberto p/ enviar' }));
+      return;
+    }
+    if (msg.sha256 && msg.sha256 !== meta.sha256) {
+      this._sendToPeer(peer, 'ctl', JSON.stringify({ t: 'ctl',
+        kind: 'game-error', code: 'hash-mismatch',
+        message: 'guest pediu outro jogo (SHA-256 diferente do host)' }));
+      return;
+    }
+    if (!meta.transferable) {
+      this._gameState = 'blocked';
+      this._sendToPeer(peer, 'ctl', JSON.stringify({ t: 'ctl',
+        kind: 'game-blocked', code: 'too-large',
+        message: tooLargeText(meta) }));
+      this._status('waiting', 'guest sem o jogo, mas ele tem ' +
+        formatMb(meta.size) + ' MB (limite 50 MB p/ temporário) — ' +
+        'ele precisa abrir o mesmo arquivo local (SHA-256 ' +
+        meta.sha256 + ')');
+      return;
+    }
+    if (!meta.bytes) {
+      this._sendToPeer(peer, 'ctl', JSON.stringify({ t: 'ctl',
+        kind: 'game-error', code: 'no-bytes',
+        message: 'host não tem os bytes do jogo em memória p/ enviar — ' +
+          'reabra o jogo e crie a sala de novo' }));
+      this._status('error', 'não tenho os bytes do jogo em memória p/ ' +
+        'enviar ao guest — reabra o jogo e crie a sala de novo');
+      return;
+    }
+    if (this.transport !== 'p2p' || !peer.game ||
+        peer.game.readyState !== 'open') {
+      this._pendingGameRequest = peer;
+      this._status('transferring', 'guest pediu o jogo temporário "' +
+        meta.name + '" (' + formatMb(meta.size) +
+        ' MB) — aguardando o canal P2P de transferência abrir…');
+      return;
+    }
+    this._sendGameToPeer(peer);
+  };
+
+  NetplaySession.prototype._sendGameToPeer = function (peer) {
+    var self = this;
+    if (this._sendingGame || !this._localGame) return;
+    var meta = this._localGame;
+    this._sendingGame = true;
+    this._gameState = 'sending';
+    sendGameBytes(peer.game, meta.bytes, meta, {
+      now: this.now.bind(this),
+      isCancelled: function () {
+        return self.state === 'error' || self.state === 'closed' ||
+          !self.peers.has(peer.player);
+      },
+      onProgress: function (progress) {
+        self._emitTransfer(progress, progress.done);
+      }
+    }).then(function () {
+      self._sendingGame = false;
+      self._gameState = 'waiting-meta';
+      self._transfer = null;
+      try { self.onGameTransfer(null); } catch (e) { /* UI */ }
+      self._sendToPeer(peer, 'ctl', JSON.stringify({ t: 'ctl',
+        kind: 'game-sent', sha256: meta.sha256 }));
+      self._status('handshake', 'jogo temporário enviado (' +
+        formatMb(meta.size) + ' MB) — guest conferindo o SHA-256…');
+      self._maybeHandshake();
+    }).catch(function (e) {
+      self._sendingGame = false;
+      if (e.code === 'cancelled') return;
+      self._failGame('envio do jogo temporário falhou: ' + e.message,
+        { kind: 'game-error', code: e.code || 'send-failed' });
+    });
+  };
+
+  NetplaySession.prototype._maybeHandshake = function () {
+    var self = this;
+    if (this.state === 'playing' || this._helloSent) return;
+    if (!this.peers.size) return;
+    if (this.transport === 'p2p' && !this._channelsReady()) return;
+    // Host anuncia metadados+SHA-256 assim que o ctl abre (relay:
+    // ctl vai pelo websocket, só o anúncio — bytes nunca).
+    this.peers.forEach(function (peer) { self._announceGameMeta(peer); });
+    if (this._needsRemoteGame() || this._waitingGameMeta()) {
+      this._startMetaTimer();
+      if (this.state !== 'transferring') {
+        this._status('handshake', this._remoteGameMeta
+          ? 'recebendo o jogo temporário do host antes de sincronizar…'
+          : 'aguardando o host anunciar o jogo (metadados + SHA-256)…');
+      }
+      return;
+    }
+    if (this._p2pTimer) { clearTimeout(this._p2pTimer); this._p2pTimer = null; }
+    this._helloSent = true;
+    this._status('handshake', 'jogador ' + (this.player + 1) +
+      ' — conferindo se é o mesmo jogo (hello com hash do core, via ' +
+      (this.transport === 'p2p' ? 'P2P' : 'relay fallback') + ')…');
+    this._coreHello(this.currentDelay()).then(function (hello) {
+      self.peers.forEach(function (peer) { self._sendToPeer(peer, 'ctl', hello); });
+      self._maybeStart();
+    }).catch(function (e) {
+      self._status('error', 'netplay: ' + e.message);
+    });
+  };
+
+  NetplaySession.prototype._onPeerBytes = function (from, bytes) {
+    if (isHello(bytes)) {
+      this._remoteHello = bytes;
+      this._maybeStart();
+      return;
+    }
+    if (this.state !== 'playing') return;
+    this._trackInputGap(from, bytes);
+    if (this.remoteCore) {
+      this.onCorePacket(bytes);
+    } else if (this._core()) {
+      var code = this._core().receive(bytes);
+      if (code !== 0) this.noteCoreError(code);
+    }
+  };
+
+  /* Perda no canal sem retransmissão: a redundância de 8 inputs
+     do NPK2 cobre buracos curtos; buraco maior pede resend. */
+  NetplaySession.prototype._trackInputGap = function (from, bytes) {
+    var peer = this.peers.get(from);
+    var pkt = parseInputPacket(bytes);
+    if (!peer || !pkt) return;
+    peer.totalPackets++;
+    var start = pkt.frame - pkt.count + 1;
+    if (peer.nextRemoteFrame == null) {
+      peer.nextRemoteFrame = pkt.frame + 1;
+      return;
+    }
+    if (start > peer.nextRemoteFrame) {
+      peer.gapPackets += start - peer.nextRemoteFrame;
+      var nowMs = this.now();
+      if (nowMs - peer.lastResendAt > 250) {
+        peer.lastResendAt = nowMs;
+        this._sendToPeer(peer, 'ctl', JSON.stringify(
+          { t: 'ctl', kind: 'resend', fromFrame: peer.nextRemoteFrame }));
+      }
+    }
+    if (pkt.frame + 1 > peer.nextRemoteFrame) peer.nextRemoteFrame = pkt.frame + 1;
+    var expected = peer.totalPackets + peer.gapPackets;
+    peer.lossRatio = expected > 0 ? peer.gapPackets / expected : 0;
+  };
+
+  NetplaySession.prototype._onCtl = function (from, msg) {
+    if (!msg || msg.t !== 'ctl') return;
+    if (msg.kind === 'start') {
+      if (this.player !== 0 && this.state !== 'playing') {
+        this._negotiatedDelay = clampDelay(msg.delay);
+        this._begin(this._negotiatedDelay);
+      }
+    } else if (msg.kind === 'resend') {
+      // Reenvia pacotes guardados que cobrem o buraco pedido.
+      var peer = this.peers.get(from);
+      if (!peer) return;
+      var fromFrame = msg.fromFrame | 0;
+      var sent = 0;
+      for (var i = 0; i < this._sentPackets.length && sent < 32; i++) {
+        var item = this._sentPackets[i];
+        if (item.frame >= fromFrame && item.frame < fromFrame + 64) {
+          this._sendToPeer(peer, 'inputs', item.bytes);
+          sent++;
+        }
+      }
+    } else if (msg.kind === 'delay') {
+      var p = this.peers.get(from);
+      if (p) { p.delay = msg.delay; p.delayMode = msg.delayMode; }
+      this._emitStats(true);
+    } else if (msg.kind === 'game-meta') {
+      this._onGameMeta(from, msg.meta);
+    } else if (msg.kind === 'game-request') {
+      this._onGameRequest(from, msg);
+    } else if (msg.kind === 'game-ready') {
+      if (this.player === 0) {
+        this._gameReady = true;
+        this._gameState = 'ready';
+        this._status('handshake', msg.temporary
+          ? 'guest recebeu e conferiu o jogo temporário — sincronizando…'
+          : 'guest já tinha o mesmo jogo (SHA-256 confere) — sincronizando…');
+        this._maybeHandshake();
+        this._maybeStart();
+      }
+    } else if (msg.kind === 'game-sent') {
+      if (this._gameState === 'receiving') {
+        this._status('transferring', 'host terminou de enviar — ' +
+          'recebendo/conferindo o jogo temporário…');
+      }
+    } else if (msg.kind === 'game-blocked' || msg.kind === 'game-error') {
+      this._failGame(msg.message ||
+        'transferência do jogo temporário recusada pelo outro lado');
+    } else if (msg.kind === 'bye') {
+      this._stopTimers();
+      this._coreEnd();
+      this._status('closed', 'o outro jogador saiu — netplay encerrado, jogo segue local');
+    }
+  };
+
+  NetplaySession.prototype._maybeStart = function () {
+    var self = this;
+    if (!this._remoteHello || !this._helloSent || this.state === 'playing') return;
+    this._coreNegotiate(this._remoteHello, this.currentDelay()).then(function (negotiated) {
+      if (negotiated <= 0) {
+        var remote = decodeHello(self._remoteHello);
+        self._status('error', 'jogo/sistema diferente do outro lado' +
+          (remote ? ' (hash dele ' + remote.gameHash + ', seu ' + self._gameHash + ')' : '') +
+          ' — abram exatamente o mesmo arquivo SNES/NES' +
+          (self._remoteGameMeta
+            ? ' (SHA-256 do host: ' + self._remoteGameMeta.sha256 + ')'
+            : ''));
+        self.disconnect(true);
+        return;
+      }
+      self._negotiatedDelay = negotiated;
+      if (self.delayMode === 'auto') self.controller.current = negotiated;
+      if (self.player === 0) {
+        self._broadcastCtl({ t: 'ctl', kind: 'start', delay: negotiated });
+        self._begin(negotiated);
+      }
+      // Jogador 1 espera o ctl start (mesmo delay inicial dos dois).
+    }).catch(function (e) {
+      self._status('error', 'netplay: ' + e.message);
+    });
+  };
+
+  NetplaySession.prototype._begin = function (delay) {
+    var self = this;
+    this._coreBegin(this.player, delay).then(function (code) {
+      if (code !== 0) {
+        self._status('error', 'core recusou iniciar o netplay (código ' + code + ')');
+        self.disconnect();
+        return;
+      }
+      self._status('playing', 'netplay rodando via ' +
+        (self.transport === 'p2p' ? 'P2P DataChannel' : 'relay (fallback declarado)') +
+        ': você é o jogador ' + (self.player + 1) + ', delay ' + delay +
+        ' quadro(s) (' + (self.delayMode === 'auto' ? 'automático' : 'manual') +
+        ') — jogo reiniciou sincronizado' +
+        (self._receivedTemporary
+          ? ' (jogo temporário do host, só nesta sessão)' : ''));
+      self._startPing();
+      self._emitStats(true);
+    }).catch(function (e) {
+      self._status('error', 'netplay: ' + e.message);
+    });
+  };
+
+  NetplaySession.prototype._startPing = function () {
+    var self = this;
+    if (this._pingTimer) clearInterval(this._pingTimer);
+    var ping = function () {
+      if (self.state !== 'playing') return;
+      self.peers.forEach(function (peer) {
+        var id = ++peer.pingSeq;
+        peer.pingSent.set(id, self.now());
+        peer.pingTotal++;
+        // Ping antigo sem resposta = perda.
+        peer.pingSent.forEach(function (ts, pid) {
+          if (self.now() - ts > 2000) { peer.pingSent.delete(pid); peer.pingLost++; }
+        });
+        self._sendToPeer(peer, 'inputs',
+          JSON.stringify({ t: 'ping', id: id, ts: self.now() }));
+      });
+    };
+    ping();
+    this._pingTimer = setInterval(ping, 500);
+  };
+
+  NetplaySession.prototype._onPong = function (from, msg) {
+    var peer = this.peers.get(from);
+    if (!peer) return;
+    var rtt = Math.max(0, this.now() - msg.ts);
+    peer.pingSent.delete(msg.id);
+    if (peer.rttMs != null) {
+      peer.jitterMs = peer.jitterMs * 0.75 + Math.abs(rtt - peer.rttMs) * 0.25;
+    }
+    peer.rttMs = peer.rttMs == null ? rtt : peer.rttMs * 0.75 + rtt * 0.25;
+    var pingLoss = peer.pingTotal > 0 ? peer.pingLost / peer.pingTotal : 0;
+    peer.lossRatio = Math.max(peer.lossRatio || 0, pingLoss);
+    this._observeDelay();
+    this._emitStats(false);
+  };
+
+  /* Ajuste de atraso por qualidade/desempenho da conexão:
+     pior peer manda; stalls vêm das stats do core. */
+  NetplaySession.prototype._observeDelay = function () {
+    if (this.state !== 'playing' || this.delayMode !== 'auto') return;
+    var worst = null;
+    this.peers.forEach(function (peer) {
+      if (peer.rttMs != null && (!worst || peer.rttMs > worst.rttMs)) worst = peer;
+    });
+    if (!worst) return;
+    var stalls = this._coreStats ? (this._coreStats.stalls || 0) : 0;
+    var stallsDelta = Math.max(0, stalls - this._lastStalls);
+    this._lastStalls = stalls;
+    var before = this.controller.current;
+    var after = this.controller.observe({
+      rttMs: worst.rttMs, jitterMs: worst.jitterMs,
+      lossRatio: worst.lossRatio, stallsDelta: stallsDelta
+    });
+    if (after !== before) {
+      this._coreRequestDelay(after);
+      this._broadcastCtl({ t: 'ctl', kind: 'delay', delay: after, delayMode: 'auto' });
+      this._updateRoomDelay();
+      this._emitStats(true);
+    }
+  };
+
+  NetplaySession.prototype._updateRoomDelay = function () {
+    if (this.player === 0 && this.ws && this.ws.readyState === 1) {
+      this.ws.send(JSON.stringify({ t: 'update',
+        delayMode: this.delayMode, delay: this.currentDelay() }));
+    }
+  };
+
+  /* Stats do core remoto (worker) alimentam stalls/delay/overlay. */
+  NetplaySession.prototype.noteCoreStats = function (stats) {
+    this._coreStats = stats;
+    this._observeDelay();
+    this._emitStats(false);
+  };
+  NetplaySession.prototype.noteCoreError = function (code) {
+    this._status('error', 'netplay: ' + (ERROR_TEXT[String(code)] || ('erro ' + code)));
+    this.disconnect();
+  };
+
+  /* Pacote de input local pronto (core direto ou vindo do worker):
+     guarda p/ resend e manda a todos os peers pelo DataChannel. */
+  NetplaySession.prototype.sendPacket = function (bytes) {
+    var pkt = parseInputPacket(bytes);
+    if (pkt) {
+      this._sentPackets.push({ frame: pkt.frame, bytes: bytes });
+      if (this._sentPackets.length > 600) this._sentPackets.shift();
+    }
+    var self = this;
+    this.peers.forEach(function (peer) { self._sendToPeer(peer, 'inputs', bytes); });
+  };
+
+  /* Tick single-thread (core direto): amostra, envia, avança.
+     null = sem netplay; 0 = stall/buffer (segura o quadro). */
+  NetplaySession.prototype.tickOnce = function (buttons, ax, ay) {
+    var core = this._core();
+    if (this.state !== 'playing' || !core) return null;
+    try {
+      this.sendPacket(core.submit(buttons, ax, ay));
+    } catch (e) {
+      this._status('error', 'netplay: ' + e.message);
+      this.disconnect();
+      return null;
+    }
+    var ran = core.tick(3);
+    this._coreStats = core.stats();
+    this._emitStats(false);
+    return ran;
+  };
+
+  NetplaySession.prototype.playersInfo = function () {
+    var list = [{
+      player: this.player, name: (this._cfg && this._cfg.name) || '',
+      local: true, rttMs: 0, jitterMs: 0, lossRatio: 0
+    }];
+    this.peers.forEach(function (peer) {
+      list.push({
+        player: peer.player, name: peer.name, local: false,
+        rttMs: peer.rttMs, jitterMs: Math.round(peer.jitterMs),
+        lossRatio: peer.lossRatio
+      });
+    });
+    return list.sort(function (a, b) { return a.player - b.player; });
+  };
+
+  NetplaySession.prototype._emitStats = function (force) {
+    var nowMs = this.now();
+    if (!force && nowMs - this._statsAt < 250) return;
+    this._statsAt = nowMs;
+    var coreStats = this._coreStats || {};
+    var worst = null;
+    this.peers.forEach(function (peer) {
+      if (peer.rttMs != null && (!worst || peer.rttMs > worst.rttMs)) worst = peer;
+    });
+    var stats = {
+      player: this.player,
+      state: this.state,
+      room: this.room,
+      transport: this.transport,
+      fallbackReason: this.fallbackReason,
+      delayMode: this.delayMode,
+      delay: this.currentDelay(),
+      recommended: this.controller.recommended,
+      delayReason: this.controller.lastReason,
+      rttMs: worst ? Math.round(worst.rttMs) : 0,
+      jitterMs: worst ? Math.round(worst.jitterMs) : 0,
+      lossRatio: worst ? worst.lossRatio : 0,
+      frames: coreStats.frames || 0,
+      stalls: coreStats.stalls || 0,
+      maxStallStreak: coreStats.maxStallStreak || 0,
+      buffered: !!coreStats.buffered,
+      desyncFrame: coreStats.desyncFrame == null ? -1 : coreStats.desyncFrame,
+      players: this.playersInfo(),
+      coreOverlay: coreStats.overlay || null,
+      gameState: this._gameState,
+      gameReady: this._gameReady,
+      receivedTemporary: this._receivedTemporary,
+      remoteGame: this._remoteGameMeta ? {
+        name: this._remoteGameMeta.name,
+        system: this._remoteGameMeta.system,
+        size: this._remoteGameMeta.size,
+        sha256: this._remoteGameMeta.sha256,
+        transferable: this._remoteGameMeta.transferable
+      } : null,
+      transfer: this._transfer
+    };
+    stats.overlay = overlayModel(stats);
+    this.onStats(stats);
+  };
+
+  /* Troca delay na UI com a sessão rodando (auto liga/desliga). */
+  NetplaySession.prototype.setDelay = function (mode, manualDelay) {
+    this.delayMode = mode === 'manual' ? 'manual' : 'auto';
+    if (manualDelay) this.manualDelay = clampDelay(manualDelay);
+    if (this.delayMode === 'manual') {
+      this.controller.setManual(this.manualDelay);
+      if (this.state === 'playing') this._coreRequestDelay(this.manualDelay);
+    } else if (this.state === 'playing') {
+      this._observeDelay();
+    }
+    this._broadcastCtl({ t: 'ctl', kind: 'delay',
+      delay: this.currentDelay(), delayMode: this.delayMode });
+    this._updateRoomDelay();
+    this._emitStats(true);
+  };
+
+  NetplaySession.prototype.disconnect = function (silent) {
+    this._stopTimers();
+    if (this.state === 'playing') {
+      this._broadcastCtl({ t: 'ctl', kind: 'bye' });
+      this._coreEnd();
+    }
+    if (this._receiver) { this._receiver.abort(); this._receiver = null; }
+    this._transfer = null;
+    this._pendingGameRequest = null;
+    this._sendingGame = false;
+    if (this._localGame) this._localGame.bytes = null;
+    try { this.onGameTransfer(null); } catch (e) { /* UI */ }
+    this.peers.forEach(function (peer) {
+      try { if (peer.ctl) peer.ctl.close(); } catch (e) { /* ok */ }
+      try { if (peer.game) peer.game.close(); } catch (e) { /* ok */ }
+      try { if (peer.inputs) peer.inputs.close(); } catch (e) { /* ok */ }
+      try { if (peer.pc) peer.pc.close(); } catch (e) { /* ok */ }
+    });
+    this.peers.clear();
+    if (this.ws) {
+      var ws = this.ws;
+      this.ws = null;
+      ws.onclose = null; ws.onerror = null; ws.onmessage = null;
+      try {
+        if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'leave' }));
+      } catch (e) { /* ok */ }
+      try { ws.close(); } catch (e) { /* ok */ }
+    }
+    this.player = -1;
+    this.room = null;
+    this.transport = null;
+    this._helloSent = false;
+    this._remoteHello = null;
+    this._sentPackets = [];
+    this._remoteGameMeta = null;
+    this._gameReady = false;
+    this._gameState = 'idle';
+    this._receivedTemporary = false;
+    if (!silent) this._status('closed', 'netplay desconectado — jogo segue local');
+    else this.state = 'idle';
+  };
+
+  var api = {
+    FRAME_MS: FRAME_MS,
+    DEFAULT_ICE_SERVERS: DEFAULT_ICE_SERVERS,
+    recommendedDelay: recommendedDelay,
+    clampDelay: clampDelay,
+    AdaptiveDelayController: AdaptiveDelayController,
+    qualityOf: qualityOf,
+    overlayModel: overlayModel,
+    decodeHello: decodeHello,
+    isHello: isHello,
+    parseInputPacket: parseInputPacket,
+    readOverlayState: readOverlayState,
+    makeWasmNetplayCore: makeWasmNetplayCore,
+    hasWebRtc: hasWebRtc,
+    GAME_TRANSFER_MAX_BYTES: GAME_TRANSFER_MAX_BYTES,
+    GAME_CHUNK_BYTES: GAME_CHUNK_BYTES,
+    GAME_CHUNK_HEADER_BYTES: GAME_CHUNK_HEADER_BYTES,
+    formatMb: formatMb,
+    isSha256Hex: isSha256Hex,
+    sanitizeGameName: sanitizeGameName,
+    Sha256: Sha256,
+    sha256HexSync: sha256HexSync,
+    sha256Hex: sha256Hex,
+    validateGameMeta: validateGameMeta,
+    makeGameMeta: makeGameMeta,
+    tooLargeText: tooLargeText,
+    encodeGameChunk: encodeGameChunk,
+    decodeGameChunk: decodeGameChunk,
+    isGameChunk: isGameChunk,
+    transferProgress: transferProgress,
+    GameReceiver: GameReceiver,
+    sendGameBytes: sendGameBytes,
+    RoomBrowser: RoomBrowser,
+    NetplaySession: NetplaySession
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  global.Netplay = api;
+})(typeof self !== 'undefined' ? self : this);

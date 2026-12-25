@@ -36,6 +36,7 @@
  */
 'use strict';
 try { importScripts('compat.js'); } catch (e) { /* sem compat: só .wasm cru */ }
+try { importScripts('netplay.js'); } catch (e) { /* sem netplay.js: netplay declarado indisponível */ }
 
 var MAX_W = 1280, MAX_H = 720;
 var FB_OFFSET = 4096;
@@ -53,6 +54,12 @@ var system = 'snes';
 var running = false, paused = false;
 var timer = 0, nextDeadline = 0;
 var audioWrite = 0;       // quadros de áudio escritos desde o início (monotônico)
+/* Netplay P2P: a sessão (salas/sinalização/WebRTC) mora na thread
+   principal (RTCPeerConnection não existe em worker); aqui fica só
+   o core lockstep. Pacotes cruzam por postMessage: np-out (input
+   local -> DataChannel) e np-in (DataChannel -> core). */
+var npPlaying = false;
+var npStatsTick = 0;
 
 function post(type, data) {
   var msg = data || {};
@@ -60,6 +67,46 @@ function post(type, data) {
   self.postMessage(msg);
 }
 function log(text) { post('log', { text: String(text) }); }
+
+function netplayDisconnect() {
+  if (npPlaying && core && core.netplay) { try { core.netplay.end(); } catch (e) { /* ok */ } }
+  npPlaying = false;
+}
+function npReply(id, value, transfer) {
+  var msg = { type: 'np-reply', id: id, value: value };
+  if (transfer) self.postMessage(msg, transfer); else post('np-reply', msg);
+}
+function npHandle(msg) {
+  var np = core && core.netplay;
+  try {
+    if (msg.type === 'np-prepare') {
+      npReply(msg.id, np ? { supported: np.supported(), gameHash: np.gameHashHex() }
+                         : { supported: false, gameHash: '' });
+    } else if (msg.type === 'np-hello') {
+      var hello = np.hello(msg.delay, !!msg.checkFramebuffer);
+      npReply(msg.id, hello, [hello.buffer]);
+    } else if (msg.type === 'np-negotiate') {
+      npReply(msg.id, np.negotiate(new Uint8Array(msg.bytes), msg.delay, !!msg.checkFramebuffer));
+    } else if (msg.type === 'np-begin') {
+      // Adaptativo do core desligado: controlador JS (main) manda.
+      var code = np.begin(msg.player, msg.delay, false, !!msg.checkFramebuffer);
+      npPlaying = code === 0;
+      npReply(msg.id, code);
+    } else if (msg.type === 'np-end') {
+      netplayDisconnect();
+    } else if (msg.type === 'np-delay') {
+      if (np && npPlaying) np.requestManualDelay(msg.frames);
+    } else if (msg.type === 'np-in') {
+      if (np && npPlaying) {
+        var rc = np.receive(new Uint8Array(msg.bytes));
+        if (rc !== 0) post('np-error', { code: rc });
+      }
+    }
+  } catch (e) {
+    if (msg.id != null) post('np-reply', { id: msg.id, error: String(e && e.message ? e.message : e) });
+    else post('np-error', { code: -1, message: String(e && e.message ? e.message : e) });
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* Adaptador wasm                                                      */
@@ -103,12 +150,18 @@ function makeWasmCore(instance, systemName) {
     setInput: function (player, buttons, ax, ay) {
       if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
     },
+    netplay: (typeof Netplay !== 'undefined') ? Netplay.makeWasmNetplayCore(ex) : null,
     /* Roda 1 quadro e copia framebuffer+áudio para o SAB.
        Retorna {w,h,emuUs,renderUs,audioFrames}. */
     runFrame: function () {
       var t0 = performance.now();
       ex.emu_run_frame();
       var t1 = performance.now();
+      return this.publish(t0, t1);
+    },
+    /* Só copia framebuffer+áudio do último quadro p/ o SAB (o
+       tick do netplay já rodou a emulação dentro do wasm). */
+    publish: function (t0, t1) {
 
       var w = Math.min(ex.emu_framebuffer_width() | 0, MAX_W);
       var h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
@@ -200,6 +253,7 @@ function makeDemoCore() {
   var W = 256, H = 224, frame = 0, px = 120, py = 100, buttons = 0;
   return {
     kind: 'demo',
+    netplay: null,
     open: function () { frame = 0; },
     setInput: function (player, b) { if (player === 0) buttons = b; },
     runFrame: function () {
@@ -250,11 +304,34 @@ function step() {
   if (nextDeadline < now - period * 4) nextDeadline = now; // não perseguir atraso velho
 
   if (!paused) {
-    core.setInput(0, Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000);
-    core.setInput(1, Atomics.load(input, 3), Atomics.load(input, 4) / 1000, Atomics.load(input, 5) / 1000);
     var r;
     try {
-      r = core.runFrame();
+      var npRan = null;
+      if (npPlaying && core.netplay) {
+        // Lockstep: amostra o P1 local, manda o pacote p/ a main
+        // enviar pelo DataChannel P2P e avança o que der.
+        // 0 = stall/buffer: segura o último quadro (não publica).
+        var pkt = core.netplay.submit(
+          Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000);
+        self.postMessage({ type: 'np-out', bytes: pkt }, [pkt.buffer]);
+        npRan = core.netplay.tick(3);
+        if (++npStatsTick >= 15) {
+          npStatsTick = 0;
+          post('np-stats', { stats: core.netplay.stats() });
+        }
+      }
+      if (npRan !== null) {
+        if (npRan === 0) {
+          nextDeadline += period;
+          timer = setTimeout(step, Math.max(0, nextDeadline - performance.now()));
+          return;
+        }
+        r = core.publish(performance.now(), performance.now());
+      } else {
+        core.setInput(0, Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000);
+        core.setInput(1, Atomics.load(input, 3), Atomics.load(input, 4) / 1000, Atomics.load(input, 5) / 1000);
+        r = core.runFrame();
+      }
     } catch (e) {
       Atomics.store(header, 7, 3);
       post('error', { text: 'erro no core: ' + (e && e.message ? e.message : e) });
@@ -298,6 +375,7 @@ self.onmessage = async function (ev) {
       audioView = new Float32Array(sab, AUDIO_OFFSET, AUDIO_FRAMES * 2);
       post('ready', {});
     } else if (msg.type === 'open') {
+      netplayDisconnect();
       stopLoop();
       if (core) { try { core.close(); } catch (e) { /* troca de jogo */ } core = null; }
       system = msg.system || 'snes';
@@ -315,10 +393,13 @@ self.onmessage = async function (ev) {
       core.open(new Uint8Array(msg.game), msg.bios ? new Uint8Array(msg.bios) : null);
       post('opened', { kind: core.kind, system: system });
       startLoop();
+    } else if (msg.type && msg.type.indexOf('np-') === 0) {
+      npHandle(msg);
     } else if (msg.type === 'pause') {
       paused = !!msg.paused;
       if (header) Atomics.store(header, 6, (running ? 1 : 0) | (paused ? 2 : 0));
     } else if (msg.type === 'stop') {
+      netplayDisconnect();
       stopLoop();
       if (core) { try { core.close(); } catch (e) { /* fim */ } core = null; }
       Atomics.store(header, 7, 0);

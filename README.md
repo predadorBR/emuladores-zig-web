@@ -6,6 +6,21 @@ Versão web compilada dos Emuladores Zig, publicada no GitHub Pages:
 - Biblioteca de jogos por console (catálogo sob demanda de
   `https://jogos.centralnetpi.com.br/games.json`), busca, botão
   **Abrir arquivo…** e arrastar-e-soltar com animação.
+- **Netplay P2P lockstep SNES/NES**: aba **Netplay** na biblioteca
+  (igual Recentes) lista as salas abertas; o botão Netplay dentro do
+  jogo cria a sala do jogo atual. Guest sem jogo recebe cópia temporária do host até 50 MiB
+  (P2P, SHA-256 conferido, só na sessão); acima disso,
+  mesmo arquivo/hash dos dois lados, jogo
+  reinicia sincronizado. Inputs vão **direto entre os jogadores**
+  por WebRTC DataChannel (unordered, sem retransmissão, com
+  redundância/resend); o websocket é **só sinalização/salas**
+  (`netplay-server.js` do projeto, porta 3000). Como esta página é
+  https, o servidor de sinalização precisa ser **`wss://`** atrás
+  de proxy TLS (navegador bloqueia `ws://` de página https). Sem
+  TURN próprio, CGNAT/NAT simétrico pode não fechar o P2P e cai no
+  **fallback relay declarado** na tela (nunca silencioso). Delay
+  automático pelo RTT (opcional) ou manual 1–8; overlay vertical
+  com latência por jogador.
 - Overlay de ms no padrão `emu + render + apres = total`, F9 CPU/GPU
   (WebGPU), F10 original/esticado nearest, F11 tela cheia.
 - Sistemas: NES, SNES, Mega Drive, PS1, N64, Saturn, PSP, PS2 e
