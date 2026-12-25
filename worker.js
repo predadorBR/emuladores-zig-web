@@ -1,14 +1,3 @@
-async function fetchWasmBytes(url) {
-  var resp = await fetch(url);
-  if (!resp.ok) throw new Error(url + ' -> HTTP ' + resp.status);
-  if (url.indexOf('.b64') < 0) return resp.arrayBuffer();
-  var bin = atob((await resp.text()).replace(/\s+/g, ''));
-  var gz = new Uint8Array(bin.length);
-  for (var i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
-  var stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).arrayBuffer();
-}
-
 /* Emuladores Zig — worker de emulação (casca web).
  *
  * Roda o core wasm32-freestanding fora da thread principal e publica cada
@@ -46,6 +35,7 @@ async function fetchWasmBytes(url) {
  * (declarado no overlay) — serve para provar F9/F10/F11/entrada/ms sem core.
  */
 'use strict';
+try { importScripts('compat.js'); } catch (e) { /* sem compat: só .wasm cru */ }
 
 var MAX_W = 1280, MAX_H = 720;
 var FB_OFFSET = 4096;
@@ -184,7 +174,15 @@ async function loadWasmCore(systemName, wasmUrls) {
   var lastErr = null;
   for (var i = 0; i < wasmUrls.length; i++) {
     try {
-      var bytes = await fetchWasmBytes(wasmUrls[i]);
+      var resp = await fetch(wasmUrls[i]);
+      if (!resp.ok) { lastErr = new Error(wasmUrls[i] + ' -> HTTP ' + resp.status); continue; }
+      var bytes;
+      if (wasmUrls[i].indexOf('.b64') >= 0) {
+        if (!self.WebCompat) throw new Error('compat.js ausente p/ decodificar o core');
+        bytes = await self.WebCompat.decodeWasmBytes(wasmUrls[i], null, await resp.text());
+      } else {
+        bytes = await resp.arrayBuffer();
+      }
       var result = await WebAssembly.instantiate(bytes, imports);
       var c = makeWasmCore(result.instance, systemName);
       log('core wasm carregado: ' + wasmUrls[i]);

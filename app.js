@@ -1,14 +1,3 @@
-/* GitHub Pages não deixa mandar COOP/COEP: o service worker coi.js
-   adiciona os cabeçalhos e recarrega 1x p/ liberar SharedArrayBuffer.
-   Sem service worker, segue o fallback single-thread declarado. */
-if ('serviceWorker' in navigator && !window.crossOriginIsolated) {
-  navigator.serviceWorker.register('coi.js').then((reg) => {
-    if (reg.active && !sessionStorage.getItem('coi-reloaded')) {
-      sessionStorage.setItem('coi-reloaded', '1');
-      location.reload();
-    }
-  }).catch(() => {});
-}
 /* Emuladores Zig — casca web, thread principal.
  *
  * Responsabilidades: UI (arrastar/clicar para abrir), entrada
@@ -34,6 +23,30 @@ if ('serviceWorker' in navigator && !window.crossOriginIsolated) {
  * declarado no overlay. Nenhum jogo/BIOS vai no pacote.
  */
 'use strict';
+
+/* GitHub Pages não deixa mandar COOP/COEP: o service worker coi.js
+   adiciona os cabeçalhos e recarrega 1x p/ liberar SharedArrayBuffer.
+   Sem service worker (ou Safari antigo recusando), segue o fallback
+   single-thread declarado no overlay — nunca tela morta. */
+if ('serviceWorker' in navigator && !window.crossOriginIsolated) {
+  navigator.serviceWorker.register('coi.js').then((reg) => {
+    let reloaded = false;
+    try { reloaded = !!sessionStorage.getItem('coi-reloaded'); } catch (e) { /* privado */ }
+    if (reg.active && !reloaded) {
+      try { sessionStorage.setItem('coi-reloaded', '1'); } catch (e) { /* privado */ }
+      location.reload();
+    }
+  }).catch(() => {});
+}
+
+/* Compatibilidade (compat.js, carregado antes): iPhone 7 Plus para
+   no iOS 15 — sem SIMD wasm, sem DecompressionStream, OPFS sem
+   createWritable. Detecção por capacidade, fallback automático. */
+const COMPAT = window.WebCompat || null;
+const WASM_DETECT = COMPAT ? COMPAT.detectWasm()
+  : { simd: false, bulkMemory: false, variant: 'base', label: 'wasm base' };
+const OLD_IOS = COMPAT ? COMPAT.isOldIos(navigator.userAgent) : false;
+const MAX_GAME_BYTES = COMPAT ? COMPAT.maxGameBytes(navigator.userAgent) : 0;
 
 /* ---------------- contrato SAB (cópia de worker.js) ---------------- */
 const MAX_W = 1280, MAX_H = 720;
@@ -89,7 +102,8 @@ const state = {
   emuMs: 0, renderMs: 0, apresMs: 0, apresKind: '', fps: 0,
   lastFrameSeq: -1,
   lastPresentAt: 0,
-  biosPickSystem: null
+  biosPickSystem: null,
+  wasmFile: null
 };
 
 function setStatus(text) { els.status.textContent = text; }
@@ -126,7 +140,12 @@ const biosStore = {
   backend: null, // 'opfs' | 'idb'
   async init() {
     try {
-      if (navigator.storage && navigator.storage.getDirectory) {
+      /* OPFS só serve se der p/ ESCREVER: Safari 15.2+ tem getDirectory,
+         mas createWritable só chegou no Safari 26 — no iPhone 7 Plus
+         (iOS 15) o caminho certo é IndexedDB desde o início. */
+      const canWriteOpfs = typeof FileSystemFileHandle !== 'undefined' &&
+        typeof FileSystemFileHandle.prototype.createWritable === 'function';
+      if (canWriteOpfs && navigator.storage && navigator.storage.getDirectory) {
         await navigator.storage.getDirectory();
         this.backend = 'opfs';
         return;
@@ -162,29 +181,47 @@ const biosStore = {
         try { meta = JSON.parse(localStorage.getItem('emu-bios-meta-' + system) || 'null'); }
         catch (e) { meta = null; }
         return { name: localStorage.getItem('emu-bios-name-' + system) || file.name,
-                 bytes: new Uint8Array(await file.arrayBuffer()), meta };
+                 bytes: COMPAT ? await COMPAT.readBlobBytes(file) : new Uint8Array(await file.arrayBuffer()), meta };
       }
       const rec = await this._idbOp('readonly', (s) => s.get(system));
       return rec ? { name: rec.name, bytes: new Uint8Array(rec.bytes),
                      meta: rec.meta || null } : null;
-    } catch (e) { return null; }
+    } catch (e) {
+      /* OPFS falhou na leitura (Safari antigo): tenta o IndexedDB
+         antes de dizer que não há BIOS salva. */
+      if (this.backend === 'opfs') {
+        try {
+          const rec = await this._idbOp('readonly', (s) => s.get(system));
+          if (rec) return { name: rec.name, bytes: new Uint8Array(rec.bytes),
+                            meta: rec.meta || null };
+        } catch (e2) { /* sem BIOS salva */ }
+      }
+      return null;
+    }
   },
   /* meta: {source:'servidor'|'apontada', path?, url?, etag?,
      lastModified?, size?} — origem p/ mostrar na UI e p/ o HEAD
      de revalidação do bios-server.js não baixar o corpo de novo. */
   async set(system, name, bytes, meta) {
     if (this.backend === 'opfs') {
+      try { await this._setOpfs(system, name, bytes, meta); return; }
+      catch (e) { this.backend = 'idb'; /* Safari sem createWritable: salva no IDB */ }
+    }
+    await this._idbOp('readwrite', (s) =>
+      s.put({ name, bytes: bytes.slice().buffer, meta: meta || null }, system));
+  },
+  async _setOpfs(system, name, bytes, meta) {
+    {
       const root = await navigator.storage.getDirectory();
       const handle = await root.getFileHandle('bios-' + system + '.bin', { create: true });
       const writable = await handle.createWritable();
       await writable.write(bytes);
       await writable.close();
-      localStorage.setItem('emu-bios-name-' + system, name);
-      if (meta) localStorage.setItem('emu-bios-meta-' + system, JSON.stringify(meta));
-      else localStorage.removeItem('emu-bios-meta-' + system);
-    } else {
-      await this._idbOp('readwrite', (s) =>
-        s.put({ name, bytes: bytes.slice().buffer, meta: meta || null }, system));
+      try {
+        localStorage.setItem('emu-bios-name-' + system, name);
+        if (meta) localStorage.setItem('emu-bios-meta-' + system, JSON.stringify(meta));
+        else localStorage.removeItem('emu-bios-meta-' + system);
+      } catch (e) { /* storage cheio/privado: bytes já estão no OPFS */ }
     }
   },
   async clear(system) {
@@ -234,7 +271,9 @@ const KEY_BITS = {
 
 function pollGamepad() {
   inputState.pad = 0;
-  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  let pads = [];
+  try { pads = navigator.getGamepads ? navigator.getGamepads() : []; }
+  catch (e) { pads = []; }
   for (const pad of pads) {
     if (!pad || !pad.connected) continue;
     // mapeamento padrão: 0=baixo(B) 1=direita(A) 2=esquerda(Y) 3=topo(X)
@@ -910,11 +949,37 @@ function repaintLastFrame() {
 /* ================================================================== */
 const audio = {
   ctx: null, node: null, nextBufferTime: 0, ringReadPos: 0, underruns: 0,
+  /* iOS só libera áudio dentro do gesto: criar/retomar o contexto no
+     toque/clique que escolhe o jogo, não depois do download. */
+  unlock() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!this.ctx) {
+      try { this.ctx = new AC({ latencyHint: 'interactive' }); } catch (e) { return; }
+    }
+    if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
+      this.ctx.resume().catch(() => {});
+    }
+    // buffer silencioso de 1 quadro: destrava a saída no Safari antigo
+    try {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.ctx.createBuffer(1, 1, this.ctx.sampleRate || 44100);
+      src.connect(this.ctx.destination);
+      src.start(0);
+    } catch (e) { /* sem saída ainda; start() tenta de novo */ }
+  },
   async start(sab) {
-    if (this.ctx) { if (this.ctx.state === 'suspended') await this.ctx.resume(); return; }
+    if (this.ctx && this.node) {
+      if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
+      return;
+    }
+    if (this.ctx && state.audioMode === 'buffer') {
+      if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
+      return;
+    }
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) { state.audioMode = 'mudo'; return; }
-    this.ctx = new AC({ latencyHint: 'interactive' });
+    if (!this.ctx) this.ctx = new AC({ latencyHint: 'interactive' });
     try {
       await this.ctx.audioWorklet.addModule(new URL('audio-worklet.js', location.href));
       this.node = new AudioWorkletNode(this.ctx, 'emu-audio', {
@@ -934,7 +999,10 @@ const audio = {
       state.audioMode = 'buffer';
       setStatus('AudioWorklet indisponível (' + e.message + ') — áudio por fallback de buffers');
     }
-    if (this.ctx.state === 'suspended') await this.ctx.resume();
+    if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
+    if (this.ctx.state !== 'running') {
+      setStatus('áudio aguardando toque na tela (Safari/iOS) — toque num controle');
+    }
   },
   /* samples: Float32Array estéreo intercalado na taxa do core.
      Usado no single-thread e no fallback de buffers (worker+SAB lê o ring). */
@@ -1007,22 +1075,14 @@ const singleHost = {
   }
 };
 
-
-/* Core publicado como gzip+base64 (emulator.wasm.gz.b64): o upload do
-   repositório público é texto; decodifica aqui e instancia igual. */
 async function fetchWasmBytes(url) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(url + ' -> HTTP ' + resp.status);
-  if (!url.includes('.b64')) return resp.arrayBuffer();
-  const bin = atob((await resp.text()).replace(/\s+/g, ''));
-  const gz = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
-  if (typeof DecompressionStream === 'undefined')
-    throw new Error('navegador sem DecompressionStream p/ decodificar o core');
-  const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).arrayBuffer();
+  if (url.indexOf('.b64') < 0) return resp.arrayBuffer();
+  const text = await resp.text();
+  if (!COMPAT) throw new Error('compat.js ausente p/ decodificar o core');
+  return COMPAT.decodeWasmBytes(url, null, text);
 }
-
 async function loadWasmCoreHere(system, wasmUrls, host) {
   const imports = { env: {
     emu_log: (ptr, len) => console.log('[core] emu_log(' + ptr + ', ' + len + ')'),
@@ -1031,9 +1091,9 @@ async function loadWasmCoreHere(system, wasmUrls, host) {
   let lastErr = null;
   for (const url of wasmUrls) {
     try {
-      const resp = await fetch(url);
-      if (!resp.ok) { lastErr = new Error(url + ' -> HTTP ' + resp.status); continue; }
-      const { instance } = await WebAssembly.instantiate(await fetchWasmBytes(url), imports);
+      const bytes = await fetchWasmBytes(url);
+      const { instance } = await WebAssembly.instantiate(bytes, imports);
+      state.wasmFile = url.split('/').pop();
       return makeWasmCoreHere(instance, system, host);
     } catch (e) { lastErr = e; }
   }
@@ -1195,10 +1255,17 @@ const workerHost = {
 function wasmUrlsFor(system) {
   const override = new URLSearchParams(location.search).get('wasm');
   if (override) return [new URL(override, location.href).href];
-  return [
-    new URL('emulator.wasm.gz.b64', location.href).href,
-    new URL('emulator.wasm', location.href).href
-  ];
+  /* Por capacidade: SIMD+bulk -> emulator.wasm; Safari/iOS antigo
+     (sem SIMD) -> emulator-base.wasm primeiro. Cada um também na
+     forma .gz.b64 do GitHub Pages; o outro é fallback. */
+  const files = COMPAT ? COMPAT.wasmFileOrder(WASM_DETECT)
+    : ['emulator-base.wasm', 'emulator.wasm'];
+  const urls = [];
+  for (const f of files) {
+    urls.push(new URL(f + '.gz.b64', location.href).href);
+    urls.push(new URL(f, location.href).href);
+  }
+  return urls;
 }
 function detectSystem(fileName) {
   const chosen = els.selSystem.value;
@@ -1289,9 +1356,18 @@ async function openGameBytes(name, gameBuffer, system, biosOverride) {
 
 async function openGameFile(file, forcedSystem) {
   if (!file) return;
+  audio.unlock();
+  if (MAX_GAME_BYTES && file.size > MAX_GAME_BYTES) {
+    setStatus('erro: ' + file.name + ' tem ' + (file.size / 1048576).toFixed(0) +
+      ' MB — acima do teto de ' + (MAX_GAME_BYTES / 1048576) +
+      ' MB deste aparelho (iOS antigo, pouca RAM por aba). ' +
+      'Use um jogo menor ou o PC/Android.');
+    return;
+  }
   const system = forcedSystem || detectSystem(file.name);
-  const gameBuffer = await file.arrayBuffer();
-  await openGameBytes(file.name, gameBuffer, system);
+  const bytes = COMPAT ? await COMPAT.readBlobBytes(file)
+    : new Uint8Array(await file.arrayBuffer());
+  await openGameBytes(file.name, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), system);
 }
 
 /* ================================================================== */
@@ -1426,7 +1502,7 @@ function renderCatalog() {
       String(g.rom).split('/').pop();
     card.append(chip, name, meta);
     if (catalog.downloading === g.id) card.disabled = true;
-    card.addEventListener('click', () => openCatalogGame(g));
+    card.addEventListener('click', () => { audio.unlock(); openCatalogGame(g); });
     els.gamesGrid.appendChild(card);
   }
 }
@@ -1469,23 +1545,49 @@ async function fetchWithProgress(url, label) {
   const resp = await fetch(url, { mode: 'cors' });
   if (!resp.ok) throw new Error(label + ': HTTP ' + resp.status);
   const total = Number(resp.headers.get('content-length')) || 0;
-  if (!resp.body || !resp.body.getReader) return resp.arrayBuffer();
+  if (MAX_GAME_BYTES && total > MAX_GAME_BYTES) {
+    throw new Error(label + ' tem ' + (total / 1048576).toFixed(0) +
+      ' MB — acima do teto de ' + (MAX_GAME_BYTES / 1048576) +
+      ' MB deste aparelho (iOS antigo, pouca RAM por aba)');
+  }
+  if (!resp.body || !resp.body.getReader) {
+    const buf = await resp.arrayBuffer();
+    if (MAX_GAME_BYTES && buf.byteLength > MAX_GAME_BYTES) {
+      throw new Error(label + ' grande demais para este aparelho (iOS antigo)');
+    }
+    return buf;
+  }
   const reader = resp.body.getReader();
-  const chunks = [];
+  /* Com tamanho conhecido, um buffer só (sem guardar chunks + cópia):
+     metade da RAM no download — importa no iPhone antigo. */
+  let out = total ? new Uint8Array(total) : null;
+  const chunks = total ? null : [];
   let got = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    chunks.push(value);
+    if (MAX_GAME_BYTES && got + value.length > MAX_GAME_BYTES) {
+      try { await reader.cancel(); } catch (e) { /* já fechou */ }
+      throw new Error(label + ' grande demais para este aparelho (iOS antigo)');
+    }
+    if (out) {
+      if (got + value.length > out.length) {
+        const next = new Uint8Array(Math.max(out.length * 2, got + value.length));
+        next.set(out.subarray(0, got));
+        out = next;
+      }
+      out.set(value, got);
+    } else chunks.push(value);
     got += value.length;
     setStatus('baixando ' + label + '… ' +
       (got / 1048576).toFixed(1) + ' MB' +
       (total ? ' de ' + (total / 1048576).toFixed(1) + ' MB' : ''));
   }
-  const out = new Uint8Array(got);
+  if (out) return out.buffer.slice(0, got);
+  const joined = new Uint8Array(got);
   let off = 0;
-  for (const c of chunks) { out.set(c, off); off += c.length; }
-  return out.buffer;
+  for (const c of chunks) { joined.set(c, off); off += c.length; }
+  return joined.buffer;
 }
 async function openCatalogGame(game) {
   if (catalog.downloading) return;
@@ -1576,7 +1678,9 @@ function updateOverlay(now) {
     state.fps.toFixed(1).replace('.', ',') + ' fps · ' +
     (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
     ' · ' + core + ' · raster CPU wasm\n' +
-    thread + ' · áudio ' + state.audioMode +
+    thread + ' · ' + WASM_DETECT.label +
+    (state.wasmFile ? ' (' + state.wasmFile + ')' : '') +
+    ' · áudio ' + state.audioMode +
     (audio.underruns ? ' (underrun ' + audio.underruns + '/s)' : '');
 }
 
@@ -1646,8 +1750,18 @@ function toggleAspect() {
   setStatus('proporção: ' + (state.stretch ? 'esticado' : 'original') + ', nearest [F10]');
 }
 function toggleFullscreen() {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else els.stage.requestFullscreen().catch((e) => setStatus('tela cheia recusada: ' + e.message));
+  /* iPhone Safari não tem fullscreen de elemento (só vídeo): avisa e
+     segue jogando na página, em vez de quebrar no clique. */
+  const el = els.stage;
+  const request = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  } else if (request) {
+    const r = request.call(el);
+    if (r && r.catch) r.catch((e) => setStatus('tela cheia recusada: ' + e.message));
+  } else {
+    setStatus('tela cheia não existe neste navegador (iPhone Safari) — vire o aparelho de lado');
+  }
 }
 function togglePause() {
   state.paused = !state.paused;
@@ -1719,7 +1833,12 @@ function wireUi() {
 
   for (const btn of els.touch.querySelectorAll('button[data-bit]')) {
     const bit = Number(btn.dataset.bit);
-    const on = (e) => { e.preventDefault(); inputState.touch |= (1 << bit); btn.classList.add('pressed'); };
+    const on = (e) => {
+      e.preventDefault();
+      audio.unlock();
+      try { btn.setPointerCapture(e.pointerId); } catch (err) { /* Safari antigo */ }
+      inputState.touch |= (1 << bit); btn.classList.add('pressed');
+    };
     const off = (e) => { e.preventDefault(); inputState.touch &= ~(1 << bit); btn.classList.remove('pressed'); };
     btn.addEventListener('pointerdown', on);
     btn.addEventListener('pointerup', off);
@@ -1748,7 +1867,8 @@ function wireUi() {
     els.fileBios.value = '';
     if (!file || !state.biosPickSystem) return;
     const system = state.biosPickSystem;
-    const bytes = new Uint8Array(await file.arrayBuffer());
+    const bytes = COMPAT ? await COMPAT.readBlobBytes(file)
+      : new Uint8Array(await file.arrayBuffer());
     // mesma validação da BIOS do servidor: arquivo errado não salva
     if (window.BiosServer) {
       const verdict = BiosServer.validateBios(system, bytes);
@@ -1793,7 +1913,8 @@ async function init() {
     ' · automático: ' + (choice ? choice.label : 'nenhum caminho') +
     ' · thread: ' +
     (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)') +
-    ' · raster CPU wasm · core: emulator-<sistema>.wasm / emulator.wasm (ausente = demonstração)';
+    ' · raster CPU wasm · ' + WASM_DETECT.label +
+    (OLD_IOS ? ' · iOS antigo: teto de jogo ' + (MAX_GAME_BYTES / 1048576) + ' MB' : '');
   setStatus('apresentação automática: ' + (choice ? choice.label : 'nenhum caminho') +
     ' — ' + summary + ' · F9 alterna quando há mais de um caminho');
   requestAnimationFrame(mainLoop);

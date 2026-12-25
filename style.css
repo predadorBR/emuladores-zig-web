@@ -304,3 +304,36 @@ table.keys td:first-child { font-family: ui-monospace, Consolas, monospace; colo
   .console-btn { padding: 9px; font-size: 13.5px; }
   .launcher-head .drop-big { font-size: 21px; }
 }
+
+/* ---------- iPhone antigo / telas pequenas (Safari iOS 15) ---------- */
+html { -webkit-text-size-adjust: 100%; }
+body { overscroll-behavior: none; }
+#stage, #touch button { touch-action: none; -webkit-touch-callout: none; }
+#catalog-search { font-size: 16px; } /* <16px faz o iOS dar zoom ao focar */
+@media (max-width: 720px) {
+  #toolbar {
+    flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    padding: 6px 8px; gap: 6px;
+  }
+  #toolbar > * { flex: 0 0 auto; }
+  .brand, .sys-label, .sep { display: none; }
+  #toolbar button, #toolbar select { padding: 6px 9px; font-size: 13.5px; }
+  #btn-render { min-width: 0; }
+  #overlay { font-size: 12px; top: 6px; left: 6px; padding: 6px 8px; }
+  #dropzone { padding: 8px; }
+  .launcher-cols { grid-template-columns: 112px 1fr; gap: 8px; }
+  #games-grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); }
+  .game-card { min-height: 88px; padding: 10px; }
+  #statusbar { font-size: 12.5px; }
+}
+@media (max-height: 500px) {
+  /* iPhone deitado: controles menores p/ não cobrir o jogo */
+  #touch { padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); }
+  #touch button { width: 46px; height: 46px; font-size: 15px; }
+  .touch-dpad, .touch-face {
+    grid-template-columns: repeat(3, 46px);
+    grid-template-rows: repeat(3, 46px); gap: 4px;
+  }
+  .touch-mid button { width: auto; height: 34px; }
+  #overlay { font-size: 11.5px; line-height: 1.35; }
+}

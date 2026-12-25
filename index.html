@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101216">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Emuladores Zig — web</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -181,6 +184,11 @@
   <p class="hint">
     Gamepad: mapeamento padrão (direcional, analógico esquerdo, A/B/X/Y, L/R, Start/Select).
     No celular/tablet, botão <em>Toque</em> mostra os controles na tela.
+    <strong>iPhone 7 Plus / Safari iOS 15:</strong> roda no core wasm base
+    (sem SIMD), apresentação WebGL2/WebGL1/Canvas2D automática, BIOS salva
+    em IndexedDB e áudio liberado no toque que escolhe o jogo. Não há
+    WebGPU nem tela cheia de elemento no iPhone — vire de lado. Jogos
+    acima de 192 MB são recusados com explicação (RAM da aba).
   </p>
 
   <h2>Apresentação e overlay de desempenho</h2>
@@ -215,6 +223,7 @@
      global BiosServer; o app.js é módulo e roda depois dele)
      presenter-selection.js: cadeia WebGPU/WebGL2/WebGL1/Canvas2D,
      escolha automática por capacidade+ms (global PresenterSelection) -->
+<script src="compat.js"></script>
 <script src="bios-server.js"></script>
 <script src="presenter-selection.js"></script>
 <script type="module" src="app.js"></script>

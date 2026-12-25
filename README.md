@@ -23,3 +23,11 @@ SharedArrayBuffer/multithread. Sem service worker, roda no fallback
 single-thread declarado no overlay.
 
 Apresentação em cadeia automática por capacidade+ms: WebGPU → WebGL2 → WebGL1 → Canvas2D (F9 cicla). Raster CPU wasm; GPU é upload+escala nearest.
+
+## iPhone 7 Plus / Safari iOS 15
+
+Compatível por fallback automático: core wasm base (sem SIMD),
+apresentação WebGL2/WebGL1/Canvas2D, inflate em JS (sem
+DecompressionStream), BIOS em IndexedDB (OPFS sem createWritable),
+áudio liberado no toque e teto de jogo de 192 MB no iOS antigo.
+Sem WebGPU e sem tela cheia de elemento no iPhone: virar de lado.
