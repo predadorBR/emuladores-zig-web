@@ -31,6 +31,14 @@
  *                   fb, ver gpu-raster.js packState/unpackState)
  *              [13] bytes do estado GPU (kind>0; senão 0)
  *              [14] raster GPU aplicado no core (0/1)
+ *              [25] seqlock do quadro: ímpar = worker escrevendo
+ *                   a região do fb/estado + metadados [1..14],
+ *                   par = quadro íntegro p/ a main copiar. A main
+ *                   só aceita cópia com [25] par e igual antes/
+ *                   depois (e [0] igual); senão descarta a cópia
+ *                   rasgada e repete o quadro anterior declarado
+ *                   no overlay — nunca mistura dois quadros
+ *                   (VRAM/CGRAM desencontrados = magenta/garble).
  *   256      Int32Array entrada[64]: [0] botões P1, [1] eixo X x1000, [2] eixo Y x1000,
  *              [3] botões P2, [4] eixo X P2 x1000, [5] eixo Y P2 x1000
  *   4096     framebuffer RGBA8888, no máximo MAX_W x MAX_H
@@ -149,6 +157,26 @@ var rasterKind = 0; // kind do último quadro publicado (header [12])
  * dezenas de MiB residentes na GPU — fora do SAB, 1x por
  * geração via postMessage transferível). */
 var rasterStaticSentGen = 0;
+/* Seqlock do quadro (cabeçalho [25], contrato no topo): abre
+   ANTES de escrever a região do fb/estado (publish do core wasm
+   e runFrame da demonstração) e fecha no publishFrame, depois
+   dos metadados e do frameSeq. Só a janela de escrita no SAB
+   fica ímpar — a emulação em si roda com o lock par, senão a
+   main repetiria quadro à toa. frameWriteEnd é idempotente p/
+   o catch do step fechar se a escrita falhar no meio (lock
+   ímpar eterno congelaria a tela repetindo o anterior). */
+var frameWriteOpen = false;
+function frameWriteBegin() {
+  if (!header || frameWriteOpen) return;
+  frameWriteOpen = true;
+  Atomics.add(header, 25, 1); // ímpar: escrevendo
+}
+function frameWriteEnd() {
+  if (!header || !frameWriteOpen) return;
+  frameWriteOpen = false;
+  Atomics.add(header, 25, 1); // par: quadro íntegro
+  Atomics.notify(header, 25);
+}
 
 function postRasterStatus(reason) {
   post('gpu-raster-status', {
@@ -311,6 +339,7 @@ function makeWasmCore(instance, systemName) {
     /* Só copia framebuffer+áudio do último quadro p/ o SAB (o
        tick do netplay já rodou a emulação dentro do wasm). */
     publish: function (t0, t1) {
+      frameWriteBegin(); // fecha no publishFrame (metadados+seq)
       var w = Math.min(ex.emu_framebuffer_width() | 0, MAX_W);
       var h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
       var gpuKind = 0, gpuStateBytes = 0;
@@ -463,6 +492,7 @@ function makeDemoCore() {
         reason: 'demonstração sem core wasm: raster CPU' };
     },
     runFrame: function () {
+      frameWriteBegin(); // escreve direto no fbView; fecha no publishFrame
       var t0 = performance.now();
       frame++;
       if (buttons & 1) py = Math.max(8, py - 2);        // cima
@@ -523,6 +553,7 @@ function publishFrame(r, fps) {
   Atomics.store(header, 14, rasterApplied ? 1 : 0);
   Atomics.add(header, 0, 1); // publica o quadro por último
   Atomics.notify(header, 0);
+  frameWriteEnd(); // par: fb/estado + metadados íntegros p/ cópia
 }
 
 function step() {
@@ -571,6 +602,7 @@ function step() {
       publishFrame(r, fps);
     }
   } catch (e) {
+    frameWriteEnd(); // escrita falhou no meio: não deixa o seqlock ímpar
     Atomics.store(header, 7, 3);
     post('error', { text: 'erro no core: ' + (e && e.message ? e.message : e) });
     running = false;
@@ -625,6 +657,8 @@ self.onmessage = async function (ev) {
       Atomics.store(header, 12, 0);
       Atomics.store(header, 13, 0);
       Atomics.store(header, 14, 0);
+      frameWriteOpen = false;
+      Atomics.store(header, 25, 0); // seqlock par: nenhum quadro em escrita
       try {
         core = await loadWasmCore(system, msg.wasmUrls || []);
         Atomics.store(header, 7, 2);

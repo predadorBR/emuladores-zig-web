@@ -2348,6 +2348,7 @@ const workerHost = {
     const transfer = biosBuffer ? [gameBuffer, biosBuffer] : [gameBuffer];
     state.lastFrameSeq = -1;
     state.lastFrame = null;
+    this.tornRepeats = 0;
     /* Eixo F9 p/ este jogo: pedido + aplicar já (fora do
        netplay). No netplay o pedido fica guardado no worker e
        só aplica depois do np-end. */
@@ -2364,44 +2365,78 @@ const workerHost = {
     Atomics.store(this.input, 2, Math.round(ay * 1000));
   },
   /* Se há quadro novo, copia p/ staging comum e devolve tempos;
-     senão null. Quadro de raster GPU (header [12]=kind>0): a
-     região do fb traz o ESTADO empacotado ([13]=bytes) e o
-     retorno traz gpuState desempacotado (views do staging —
-     writeBuffer copia na hora; readback copia antes do await).
-     Se o worker publicar outro quadro no meio da cópia, relê o
-     mais novo (máx. 2 tentativas) em vez de misturar dois. */
+     senão null (o canvas segura o quadro anterior). Quadro de
+     raster GPU (header [12]=kind>0): a região do fb traz o
+     ESTADO empacotado ([13]=bytes) e o retorno traz gpuState
+     desempacotado (views do staging — writeBuffer copia na
+     hora; readback copia antes do await).
+
+     Seqlock (header [25], contrato em worker.js): ímpar =
+     worker escrevendo fb/estado + metadados; par = íntegro.
+     Só aceita cópia com [25] par e IGUAL antes/depois e [0]
+     igual — metadados (dims/kind/bytes/ms) lidos dentro da
+     mesma janela. Cópia disputada é DESCARTADA e relida (máx.
+     4 tentativas); se a rajada de catch-up não deixar janela
+     limpa, devolve null SEM consumir o seq, conta em
+     tornRepeats (overlay declara) e o próximo rAF pega o mais
+     novo inteiro. Nunca aceita quadro rasgado: era o buraco
+     que misturava VRAM/CGRAM de rodadas diferentes (magenta/
+     garble/HUD) — o seq [0] sozinho não bastava, porque ele
+     só sobe DEPOIS da escrita: copiar durante a escrita
+     passava no teste de seq, e a 2ª tentativa aceitava de
+     qualquer jeito. */
+  tornRepeats: 0,
   pollFrame() {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let sawNew = false;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const lock = Atomics.load(this.header, 25);
       const seq = Atomics.load(this.header, 0);
       if (seq === state.lastFrameSeq) return null;
+      sawNew = true;
+      if (lock & 1) continue; // escrevendo: não copia por cima
       const w = Math.min(Atomics.load(this.header, 1), MAX_W);
       const h = Math.min(Atomics.load(this.header, 2), MAX_H);
-      if (w <= 0 || h <= 0) { state.lastFrameSeq = seq; return null; }
       const rasterKind = Atomics.load(this.header, 12) | 0;
+      const meta = {
+        emuUs: Atomics.load(this.header, 3),
+        renderUs: Atomics.load(this.header, 4),
+        // pacing (contrato worker.js): [9] alvo Hz x100,
+        // [10] dívida de catch-up descartada, [11] quadros
+        // emulados no total (fps do jogo, não do display)
+        targetHz: Atomics.load(this.header, 9) / 100,
+        droppedFrames: Atomics.load(this.header, 10),
+        emulatedTotal: Atomics.load(this.header, 11)
+      };
+      const stable = () =>
+        Atomics.load(this.header, 25) === lock &&
+        Atomics.load(this.header, 0) === seq;
+      if (w <= 0 || h <= 0) {
+        if (!stable()) continue;
+        state.lastFrameSeq = seq;
+        return null;
+      }
       const stateBytes = rasterKind
         ? Math.min(Atomics.load(this.header, 13) | 0, this.staging.length)
         : 0;
       const bytes = rasterKind ? stateBytes : w * h * 4;
-      if (bytes <= 0) { state.lastFrameSeq = seq; return null; }
-      this.staging.set(this.fbSab.subarray(0, bytes));
-      if (Atomics.load(this.header, 0) !== seq && attempt === 0) {
-        continue; // quadro novo no meio: pega ele inteiro
+      if (bytes <= 0) {
+        if (!stable()) continue;
+        state.lastFrameSeq = seq;
+        return null;
       }
-      state.lastFrameSeq = Atomics.load(this.header, 0);
+      this.staging.set(this.fbSab.subarray(0, bytes));
+      if (!stable()) continue; // rasgou: descarta e relê inteiro
+      state.lastFrameSeq = seq;
       const gpuState = rasterKind
         ? GR.unpackState(this.staging.subarray(0, stateBytes),
             rasterKind, h, w) // w: Mega Drive 256/320
         : null;
-      return { fb: this.staging, w, h, gpuState, rasterKind,
-               emuUs: Atomics.load(this.header, 3),
-               renderUs: Atomics.load(this.header, 4),
-               // pacing (contrato worker.js): [9] alvo Hz x100,
-               // [10] dívida de catch-up descartada, [11] quadros
-               // emulados no total (fps do jogo, não do display)
-               targetHz: Atomics.load(this.header, 9) / 100,
-               droppedFrames: Atomics.load(this.header, 10),
-               emulatedTotal: Atomics.load(this.header, 11) };
+      return { fb: this.staging, w, h, gpuState, rasterKind, ...meta };
     }
+    /* Rajada sem janela limpa: repete o anterior declarado
+       (canvas segura; overlay conta) e NÃO consome o seq —
+       o próximo rAF apresenta o mais novo íntegro. */
+    if (sawNew) this.tornRepeats++;
     return null;
   }
 };
@@ -2944,6 +2979,9 @@ function updateOverlay(now) {
     (state.readbackSkipped
       ? 'readback ocupado: ' + state.readbackSkipped +
         ' apresentação(ões) pulada(s), emulação no ritmo\n' : '') +
+    (state.threadMode === 'worker' && workerHost.tornRepeats
+      ? 'cópia SAB disputada: quadro anterior repetido ' +
+        workerHost.tornRepeats + 'x (nunca quadro rasgado)\n' : '') +
     'jogo ' + state.gameFps.toFixed(1).replace('.', ',') + ' fps' +
     (state.targetHz ? ' (alvo ' + PACING.formatHz(state.targetHz, 2) + ' Hz)' : '') +
     ' · display ' + (state.displayHz ? state.displayHz + ' Hz' : '— Hz') +
