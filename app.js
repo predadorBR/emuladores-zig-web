@@ -4,13 +4,20 @@
  * (teclado/gamepad/toque), BIOS persistida (OPFS/IndexedDB), apresentação,
  * áudio (AudioWorklet, com fallback) e overlay de ms emu+render+apres=total.
  *
- * Apresentação em cadeia, por capacidade: WebGPU (compute) -> WebGL2 ->
- * WebGL1 -> Canvas2D. A seleção automática mede o ms de apresentação de
- * cada caminho suportado numa bancada curta e escolhe pela regra de
- * presenter-selection.js (capacidade + ms); F9 cicla automático e os
- * caminhos suportados. Isto é só upload do framebuffer + escala nearest:
- * o raster continua na CPU, dentro do core wasm — nenhum caminho daqui
- * desenha o jogo na GPU.
+ * Dois eixos independentes (gpu-raster.js):
+ *   F9       = raster: CPU wasm ⇄ GPU WebGPU compute (SNES/NES; padrão
+ *              GPU onde existe). Ligado, o core não rasteriza na CPU:
+ *              o estado por scanline vem do worker/SAB (ou direto, no
+ *              single-thread) e o compute reconstrói cada pixel aqui.
+ *              Onde não existe, F9 declara e não mexe em nada.
+ *   Shift+F9 = apresentação: automática -> Canvas2D -> WebGL1 ->
+ *              WebGL2 -> WebGPU (só suportados; seletor ao lado dos
+ *              botões faz o mesmo direto). A automática mede o ms de
+ *              cada caminho numa bancada curta e escolhe pela regra
+ *              de presenter-selection.js (capacidade + ms).
+ * Raster GPU apresentando em WebGPU: sem readback. Apresentando em
+ * WebGL/Canvas2D: readback GPU->CPU medido e declarado no overlay.
+ * Netplay: raster GPU não liga (lockstep confere o fb da CPU).
  *
  * Pacing: a velocidade é o refresh do sistema emulado
  * (emu_target_fps do core; SNES NTSC 60,0988 Hz), nunca o do
@@ -85,7 +92,9 @@ const els = {
   canvasWebgpu: $('canvas-webgpu'), canvasWebgl2: $('canvas-webgl2'),
   canvasWebgl1: $('canvas-webgl1'), canvasCanvas2d: $('canvas-canvas2d'),
   fileGame: $('file-game'), fileBios: $('file-bios'), selSystem: $('sel-system'),
-  btnRender: $('btn-render'), btnAspect: $('btn-aspect'), btnPause: $('btn-pause'),
+  btnRaster: $('btn-raster'), btnPresenter: $('btn-presenter'),
+  selPresenter: $('sel-presenter'),
+  btnAspect: $('btn-aspect'), btnPause: $('btn-pause'),
   panel: $('panel'), touch: $('touch'),
   consoleList: $('console-list'), gamesGrid: $('games-grid'),
   gamesTitle: $('games-title'), gamesCount: $('games-count'),
@@ -104,8 +113,67 @@ const els = {
   btnNetplayDisconnect: $('btn-netplay-disconnect')
 };
 
+/* Raster GPU + eixos F9/Shift+F9 (gpu-raster.js, carregado antes).
+   Se o arquivo faltar no pacote, a casca não quebra: raster fica
+   CPU declarado e o Shift+F9 continua ciclando a apresentação. */
+const GR = window.GpuRaster || (() => {
+  const cycle = ['auto', 'canvas2d', 'webgl1', 'webgl2', 'webgpu'];
+  const label = { auto: 'automática', canvas2d: 'Canvas2D',
+    webgl1: 'WebGL1', webgl2: 'WebGL2', webgpu: 'WebGPU' };
+  const reason = 'raster GPU indisponível: gpu-raster.js ausente no pacote';
+  return {
+    KIND: { none: 0, snes: 1, nes: 2 },
+    supportsKind: () => false,
+    stateBytes: () => 0,
+    readStateFromWasm: () => null,
+    packState: () => 0,
+    unpackState: () => null,
+    rasterAvailability: () => ({ available: false, reason }),
+    initialAxes: () => ({ raster: 'cpu', presenter: 'auto',
+      rasterAvailable: false, rasterReason: reason }),
+    toggleRaster: (axes) => ({ axes, changed: false, notice: reason }),
+    cyclePresenter: (axes, supported) => {
+      const opts = cycle.filter((id) =>
+        id === 'auto' || (supported || []).includes(id));
+      const next = opts[(opts.indexOf(axes.presenter) + 1) % opts.length];
+      return { axes: Object.assign({}, axes, { presenter: next }),
+        changed: next !== axes.presenter,
+        notice: 'apresentação: ' + label[next] + ' [Shift+F9]' };
+    },
+    rasterLabel: () => 'CPU wasm',
+    presenterLabel: (axes, active) => axes.presenter === 'auto'
+      ? 'automática' + (active ? ' (' + (label[active] || active) + ')' : '')
+      : (label[axes.presenter] || axes.presenter),
+    axesLabels: (axes, active) => ({
+      rasterButton: 'F9 · raster CPU wasm (GPU indisponível)',
+      presenterButton: 'Shift+F9 · apresentação ' +
+        (axes.presenter === 'auto'
+          ? 'automática' + (active ? ' (' + (label[active] || active) + ')' : '')
+          : (label[axes.presenter] || axes.presenter))
+    }),
+    needsReadback: () => false,
+    overlayText: (o) => 'raster CPU wasm · apresentação ' +
+      (label[o.activePresenter] || o.activePresenter || '—') + '\n' +
+      'emu ' + o.emuMs.toFixed(2).replace('.', ',') + ' + render ' +
+      o.renderMs.toFixed(2).replace('.', ',') + ' + apres ' +
+      o.apresMs.toFixed(2).replace('.', ',') + ' = ' +
+      (o.emuMs + o.renderMs + o.apresMs).toFixed(2).replace('.', ',') + ' ms',
+    GpuRaster: null
+  };
+})();
+/* kind do raster GPU por sistema da casca (contrato gpu-raster.js) */
+function rasterKindForSystem(system) {
+  return system === 'snes' ? GR.KIND.snes
+    : system === 'nes' ? GR.KIND.nes : GR.KIND.none;
+}
+
 const state = {
-  presentMode: 'auto',    // 'auto' | id do caminho fixado no F9
+  // Eixos independentes: axes.raster (F9) x axes.presenter
+  // (Shift+F9; presentMode é o espelho dele p/ o resto da casca).
+  axes: GR.initialAxes({ kind: 0, webgpu: false }),
+  rasterPreference: null, // null = padrão (GPU onde existe); 'cpu'|'gpu' após F9
+  rasterNote: '',         // recusa/força declarada (core, netplay, device)
+  presentMode: 'auto',    // 'auto' | id fixado no Shift+F9/seletor
   activePresenterId: 'canvas2d', // caminho apresentando agora
   autoPresenterId: null,  // escolha automática (capacidade+ms)
   stretch: false,         // false=original (proporção), true=esticado — F10
@@ -119,8 +187,15 @@ const state = {
   coreKind: 'nenhum',     // 'wasm' | 'demo' | 'nenhum' | 'erro'
   threadMode: 'single',   // 'worker' | 'single'
   audioMode: 'mudo',      // 'worklet-sab' | 'worklet-chunks' | 'buffer' | 'mudo'
-  fbW: 0, fbH: 0, lastFrameFb: null, // p/ repintar no F9/F10 pausado
+  fbW: 0, fbH: 0,
+  // Último quadro p/ repintar ao trocar eixo/F10 pausado:
+  // {type:'fb', fb, w, h} ou {type:'gpu', gpuState, w, h} (cópia).
+  lastFrame: null,
   emuMs: 0, renderMs: 0, apresMs: 0, apresKind: '',
+  renderKind: '',        // 'CPU wasm' | 'GPU timestamp' | 'submit CPU'…
+  readbackMs: null,      // só raster GPU fora do WebGPU (declarado)
+  readbackSkipped: 0,    // apresentações puladas c/ readback ocupado
+  frameToken: 0,         // invalida readback velho ao trocar de eixo
   // Pacing: fps do JOGO (quadros emulados/s medidos), taxa-alvo do
   // sistema (refresh_hz do core) e Hz do DISPLAY (rAF medido) são
   // três números diferentes — numa TV 120 Hz o jogo segue ~60,1.
@@ -133,7 +208,6 @@ const state = {
 };
 
 function setStatus(text) { els.status.textContent = text; }
-function fmtMs(v) { return v.toFixed(2).replace('.', ',').padStart(6, ' '); }
 
 /* Seleção de apresentação (presenter-selection.js, carregado antes
    deste módulo). Se o arquivo faltar no pacote, a casca não quebra:
@@ -403,11 +477,12 @@ function currentButtons() { return inputState.kb | inputState.touch | inputState
 /* ================================================================== */
 /* Apresentação em cadeia: WebGPU -> WebGL2 -> WebGL1 -> Canvas2D.    */
 /*                                                                    */
-/* Todos os caminhos fazem a mesma coisa: upload do framebuffer       */
-/* RGBA8888 já desenhado pelo core (raster na CPU wasm, declarado) +  */
-/* escala nearest p/ o retângulo de destino (original com letterbox   */
-/* ou esticado, PS.viewportRect) + apresentação. Um canvas por        */
-/* caminho, porque um canvas só aceita um tipo de contexto.           */
+/* Apresentar fb CPU (raster CPU wasm, ou readback do raster GPU):    */
+/* upload RGBA8888 + escala nearest p/ o retângulo de destino         */
+/* (original com letterbox ou esticado, PS.viewportRect). Raster GPU  */
+/* apresentando em WebGPU não passa por aqui: o GpuRaster rasteriza e  */
+/* escala no mesmo device, sem readback (presentGpuFrame). Um canvas  */
+/* por caminho, porque um canvas só aceita um tipo de contexto.       */
 /*                                                                    */
 /* Contrato de cada apresentador:                                     */
 /*   init()        cria contexto/shaders ou lança erro em pt-BR       */
@@ -888,6 +963,102 @@ function presenterCandidates() {
 }
 function activePresenter() { return presenters[state.activePresenterId]; }
 
+/* ================================================================== */
+/* Eixos F9 (raster) x Shift+F9 (apresentação)                         */
+/* ================================================================== */
+/* Instância do raster GPU sobre o MESMO device/canvas do
+   apresentador WebGPU (criada em initPresenters). null = sem
+   WebGPU ou shader recusado: raster CPU declarado. */
+let gpuRaster = null;
+let gpuRasterError = '';
+function webgpuRasterAvailable() {
+  return !!(gpuRaster && !gpuRaster.lost &&
+    presenters.webgpu && presenters.webgpu.ok);
+}
+function netplayActive() {
+  return !!(netplayUi.session &&
+    ['connecting', 'waiting', 'transferring', 'handshake', 'playing']
+      .includes(netplayUi.state));
+}
+/* Recalcula o eixo raster p/ o sistema (abertura/troca de jogo),
+   PRESERVANDO o eixo de apresentação. Sem preferência do usuário
+   (nunca apertou F9), vale o padrão: GPU onde existe. Com
+   preferência, ela vale onde existe; onde não existe, CPU
+   declarado sem apagar a preferência p/ o próximo SNES/NES. */
+function refreshAxesForSystem(system) {
+  const kind = rasterKindForSystem(system);
+  const av = GR.rasterAvailability(
+    { kind, webgpu: webgpuRasterAvailable() });
+  let raster;
+  if (state.rasterPreference) {
+    raster = av.available ? state.rasterPreference : 'cpu';
+  } else {
+    raster = GR.initialAxes(
+      { kind, webgpu: webgpuRasterAvailable() }).raster;
+  }
+  state.axes = {
+    raster,
+    presenter: state.axes.presenter, // outro eixo intacto
+    rasterAvailable: av.available,
+    rasterReason: av.reason
+  };
+  state.rasterNote = '';
+  state.readbackMs = null;
+  applyPresentation();
+  return state.axes;
+}
+/* Manda o pedido do eixo raster p/ onde o core mora. Worker:
+   mensagem (vale do próximo quadro; status volta assíncrono).
+   Single-thread: direto, recusa volta na hora. Netplay ativo:
+   não liga — pedido fica guardado e volta ao sair da sala. */
+function sendRasterToCore() {
+  const on = state.axes.raster === 'gpu';
+  if (state.threadMode === 'worker') {
+    if (workerHost.worker) {
+      workerHost.worker.postMessage({ type: 'gpu-raster', on });
+    }
+    return true;
+  }
+  if (!singleHost.core || !singleHost.core.setGpuRaster) return true;
+  const res = singleHost.core.setGpuRaster(on && !netplayActive());
+  if (on && !netplayActive() && !res.applied) {
+    handleRasterRefused(res.reason);
+    return false;
+  }
+  return true;
+}
+/* Fallback do raster: volta p/ CPU declarado SEM tocar no eixo
+   de apresentação (nem modo, nem caminho ativo). A preferência
+   do usuário fica: próximo jogo SNES/NES tenta de novo. */
+function forceRasterCpu(reason) {
+  state.axes = Object.assign({}, state.axes, {
+    raster: 'cpu', rasterAvailable: false,
+    rasterReason: reason || state.axes.rasterReason
+  });
+  state.rasterNote = reason || '';
+  state.readbackMs = null;
+  applyPresentation();
+}
+function handleRasterRefused(reason) {
+  forceRasterCpu(reason ||
+    'raster GPU recusado pelo core — segue CPU wasm');
+  setStatus(state.rasterNote +
+    ' · apresentação intacta: ' +
+    GR.presenterLabel(state.axes, state.activePresenterId) +
+    ' [Shift+F9]');
+}
+/* Status vindo do worker (abertura ou F9 ao vivo). Recusa com
+   pedido GPU: eixo raster cai p/ CPU declarado, apresentação
+   não muda. Confirmação limpa a nota. */
+function handleRasterStatus(wanted, applied, reason) {
+  if (wanted && !applied && !netplayActive()) {
+    handleRasterRefused(reason);
+  } else if (applied || !wanted) {
+    if (!netplayActive()) state.rasterNote = '';
+    applyPresentation();
+  }
+}
+
 /* Bancada curta de apresentação: quadro sintético 320x240 (padrão
    gerado aqui, nenhum jogo/BIOS), esticado no tamanho real do palco
    (teto 1600x900), aquecimento + mediana de até 9 amostras de
@@ -927,8 +1098,9 @@ async function benchmarkPresenter(p) {
 
 /* Testa a cadeia inteira (capacidade), mede cada caminho suportado
    (ms) e escolhe o automático. Contextos dos caminhos não escolhidos
-   ficam vivos p/ o F9 trocar na hora — são 4 canvas pequenos; o
-   custo é declarado no README. */
+   ficam vivos p/ o Shift+F9 trocar na hora — são 4 canvas pequenos;
+   o custo é declarado no README. Com WebGPU de pé, cria também o
+   raster GPU (F9) sobre o mesmo device/canvas. */
 async function initPresenters() {
   for (const meta of PS.PRESENTERS) {
     const p = presenters[meta.id];
@@ -957,6 +1129,26 @@ async function initPresenters() {
   state.autoPresenterId = choice ? choice.id : 'canvas2d';
   state.activePresenterId = state.autoPresenterId;
   state.presentMode = 'auto';
+  state.axes = Object.assign({}, state.axes, { presenter: 'auto' });
+  /* Raster GPU (eixo F9) sobre o device/canvas do apresentador
+     WebGPU. Falha aqui NÃO derruba a apresentação WebGPU: só o
+     raster fica CPU declarado, com o motivo. */
+  gpuRaster = null;
+  gpuRasterError = '';
+  if (presenters.webgpu.ok && GR.GpuRaster) {
+    try {
+      gpuRaster = await GR.GpuRaster.create({
+        device: presenters.webgpu.device,
+        context: presenters.webgpu.context,
+        format: presenters.webgpu.format
+      });
+    } catch (e) {
+      gpuRaster = null;
+      gpuRasterError = e && e.message ? e.message : String(e);
+      console.log('[raster GPU] indisponível:', gpuRasterError);
+    }
+  }
+  refreshAxesForSystem(state.system);
   applyPresentation();
   return choice;
 }
@@ -971,24 +1163,47 @@ function presentationSummary() {
   }).join(' → ');
 }
 
+/* Sincroniza canvas visível + botões/seletor dos DOIS eixos.
+   Não decide nada: quem muda eixo é toggleRasterAxis (F9),
+   cyclePresenterAxis/setPresenterAxis (Shift+F9/seletor). */
 function applyPresentation() {
   for (const meta of PS.PRESENTERS) {
     const p = presenters[meta.id];
     if (p && p.canvas) p.canvas.hidden = meta.id !== state.activePresenterId;
   }
-  const p = activePresenter();
-  els.btnRender.textContent = 'F9 · ' + (p && p.ok ? p.label : 'nenhum caminho') +
-    (state.presentMode === 'auto' ? ' (auto)' : ' (manual)');
-  els.btnRender.title = 'F9 — cicla apresentação: automático → ' +
-    supportedPresenterIds().map((id) => PS.label(id)).join(' → ') +
-    ' (só os suportados neste aparelho)';
+  const labels = GR.axesLabels(state.axes, state.activePresenterId);
+  if (els.btnRaster) {
+    els.btnRaster.textContent = labels.rasterButton;
+    els.btnRaster.setAttribute('aria-pressed',
+      state.axes.raster === 'gpu' ? 'true' : 'false');
+    els.btnRaster.title = 'F9 — alterna SÓ o raster: CPU wasm ⇄ ' +
+      'GPU WebGPU (compute, SNES/NES). Não mexe na apresentação' +
+      (state.axes.rasterAvailable ? ''
+        : ' — agora: ' + (state.rasterNote || state.axes.rasterReason));
+  }
+  if (els.btnPresenter) {
+    els.btnPresenter.textContent = labels.presenterButton;
+    els.btnPresenter.title = 'Shift+F9 — cicla SÓ a apresentação: ' +
+      'automática → Canvas2D → WebGL1 → WebGL2 → WebGPU ' +
+      '(só os suportados neste aparelho). Não mexe no raster';
+  }
+  if (els.selPresenter) {
+    els.selPresenter.value = state.axes.presenter;
+    for (const opt of els.selPresenter.options) {
+      opt.disabled = opt.value !== 'auto' &&
+        !(presenters[opt.value] && presenters[opt.value].ok);
+    }
+  }
 }
 
 let presentDepth = 0; // >0 dentro de presentFrame (evita repintar recursivo)
 
 /* Caminho morreu (contexto/dispositivo perdido ou erro ao
    apresentar): marca fora da cadeia, reescolhe o automático entre
-   os restantes e avisa. Se era manual no F9, volta p/ automático. */
+   os restantes e avisa. Se era manual no Shift+F9, volta p/
+   automático. Perder o WebGL/Canvas NÃO mexe no raster (F9);
+   perder o device WebGPU derruba também o raster GPU (mesmo
+   device) — declarado, e o core volta a rasterizar na CPU. */
 function handlePresenterLost(id, reason) {
   const p = presenters[id];
   if (!p || !p.ok) return;
@@ -999,12 +1214,21 @@ function handlePresenterLost(id, reason) {
   state.autoPresenterId = choice ? choice.id : null;
   if (wasActive || state.presentMode === id) {
     state.presentMode = 'auto';
+    state.axes = Object.assign({}, state.axes, { presenter: 'auto' });
     if (choice) state.activePresenterId = choice.id;
+  }
+  let rasterMsg = '';
+  if (id === 'webgpu' && state.axes.raster === 'gpu') {
+    gpuRaster = null;
+    forceRasterCpu('raster GPU indisponível: ' + reason);
+    sendRasterToCore(); // core volta a rasterizar na CPU
+    rasterMsg = ' · raster voltou p/ CPU wasm [F9]';
   }
   applyPresentation();
   if (wasActive && presentDepth === 0) repaintLastFrame();
   setStatus(PS.label(id) + ' indisponível (' + reason + ') — apresentação agora: ' +
-    (choice ? PS.label(state.activePresenterId) + ' (automático)' : 'nenhum caminho'));
+    (choice ? PS.label(state.activePresenterId) + ' (automático)' : 'nenhum caminho') +
+    rasterMsg);
 }
 
 /* Apresenta um quadro; se o caminho ativo falhar, desce a cadeia e
@@ -1025,6 +1249,7 @@ function presentFrameInner(fbBytes, w, h) {
       if (!choice) break;
       state.activePresenterId = choice.id;
       state.presentMode = 'auto';
+      state.axes = Object.assign({}, state.axes, { presenter: 'auto' });
       applyPresentation();
       continue;
     }
@@ -1037,12 +1262,103 @@ function presentFrameInner(fbBytes, w, h) {
   return { ms: 0, kind: 'sem caminho' };
 }
 
+/* Quadro de raster GPU (estado por scanline, sem fb CPU):
+   - apresentando em WebGPU: compute raster + escala/blit no mesmo
+     device, SEM readback; renderMs/apresMs vêm do GpuRaster.
+   - apresentando em WebGL/Canvas2D: rasteriza na GPU e lê de
+     volta (readback assíncrono, custo declarado). Não bloqueia o
+     pacing: um readback por vez; quadro que chega com readback
+     ocupado pula só a APRESENTAÇÃO (emulação segue no ritmo do
+     sistema, contagem no overlay) — nunca segura o emulador.
+   Erro/sem device: raster volta p/ CPU declarado e o core é
+   avisado; o eixo de apresentação não muda. Retorna tempos ou
+   null (async/erro/skip — quem chama não atualiza ms). */
+let readbackInFlight = false;
+function presentGpuFrame(frame) {
+  if (!gpuRaster || gpuRaster.lost) {
+    forceRasterCpu('raster GPU indisponível: ' +
+      (gpuRasterError || 'device WebGPU perdido') +
+      ' — segue CPU wasm');
+    sendRasterToCore();
+    setStatus(state.rasterNote + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId));
+    return null;
+  }
+  const gpuState = frame.gpuState;
+  if (!GR.needsReadback(state.axes, state.activePresenterId)) {
+    try {
+      const dst = presentationDstSize();
+      const r = gpuRaster.present(gpuState,
+        { dstW: dst.w, dstH: dst.h, stretch: state.stretch });
+      state.lastFrame = { type: 'gpu', gpuState, w: frame.w, h: frame.h };
+      /* copyUs: cópia do estado no single-thread (main); no
+         worker o pack roda na thread dele, fora deste ms. */
+      return { renderMs: r.renderMs + (frame.copyUs || 0) / 1000,
+        renderKind: r.renderKind,
+        apresMs: r.apresMs, apresKind: 'escala+blit WebGPU',
+        readbackMs: null };
+    } catch (e) {
+      forceRasterCpu('raster GPU falhou (' +
+        (e && e.message ? e.message : e) + ') — segue CPU wasm');
+      sendRasterToCore();
+      setStatus(state.rasterNote + ' · apresentação intacta: ' +
+        GR.presenterLabel(state.axes, state.activePresenterId));
+      return null;
+    }
+  }
+  /* Readback: copia o estado antes do await (o SAB/staging do
+     próximo quadro sobrescreveria as views). A cópia entra no
+     custo declarado do readback. */
+  if (readbackInFlight) { state.readbackSkipped++; return null; }
+  readbackInFlight = true;
+  const token = state.frameToken;
+  const tCopy = performance.now();
+  const stateCopy = {
+    kind: gpuState.kind, width: gpuState.width, height: gpuState.height,
+    buffers: gpuState.buffers.map((b) => b.slice())
+  };
+  const copyMs = performance.now() - tCopy;
+  const emuMs = frame.emuUs / 1000;
+  gpuRaster.rasterizeToCpu(stateCopy).then((rb) => {
+    readbackInFlight = false;
+    if (token !== state.frameToken) return; // eixo trocou: quadro velho
+    const apres = presentFrame(rb.fb, rb.width, rb.height);
+    const readbackMs = rb.readbackMs + copyMs +
+      (frame.copyUs || 0) / 1000;
+    state.fbW = rb.width;
+    state.fbH = rb.height;
+    state.lastFrame = { type: 'fb', fb: rb.fb, w: rb.width, h: rb.height };
+    state.emuMs = ema(state.emuMs, emuMs, 0.12);
+    state.renderMs = ema(state.renderMs, rb.renderMs + readbackMs, 0.12);
+    state.renderKind = rb.renderKind;
+    state.readbackMs = state.readbackMs === null
+      ? readbackMs : ema(state.readbackMs, readbackMs, 0.12);
+    state.apresMs = ema(state.apresMs, apres.ms, 0.12);
+    state.apresKind = apres.kind;
+  }).catch((e) => {
+    readbackInFlight = false;
+    forceRasterCpu('readback do raster GPU falhou (' +
+      (e && e.message ? e.message : e) + ') — segue CPU wasm');
+    sendRasterToCore();
+    setStatus(state.rasterNote + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId));
+  });
+  return null;
+}
+
 /* Repinta o último quadro no caminho/proporção novos — sem isso,
-   trocar no F9/F10 com o jogo pausado mostraria canvas em branco
-   (preserveDrawingBuffer desligado) até o próximo quadro. */
+   trocar de eixo/F10 com o jogo pausado mostraria canvas em
+   branco (preserveDrawingBuffer desligado) até o próximo quadro.
+   Quadro GPU repinta do estado guardado (pausado, o SAB não é
+   sobrescrito); fora do WebGPU passa pelo readback declarado. */
 function repaintLastFrame() {
-  if (state.lastFrameFb && state.fbW > 0 && state.fbH > 0) {
-    presentFrame(state.lastFrameFb, state.fbW, state.fbH);
+  const last = state.lastFrame;
+  if (!last || !(last.w > 0) || !(last.h > 0)) return;
+  if (last.type === 'gpu') {
+    presentGpuFrame({ gpuState: last.gpuState, w: last.w, h: last.h,
+      emuUs: state.emuMs * 1000 });
+  } else if (last.fb) {
+    presentFrame(last.fb, last.w, last.h);
   }
 }
 
@@ -1171,6 +1487,14 @@ const singleHost = {
       setStatus('core wasm não encontrado (' + e.message + ') — padrão de demonstração, nenhum jogo está rodando');
     }
     this.core.open(gameBytes, biosBytes);
+    /* Eixo F9 antes do primeiro quadro (estado GPU já vale no
+       quadro 1); no netplay nasce CPU e o pedido volta ao sair.
+       Recusa: raster CPU declarado, apresentação intacta. */
+    if (this.core.setGpuRaster) {
+      const on = state.axes.raster === 'gpu' && !netplayActive();
+      const res = this.core.setGpuRaster(on);
+      if (on && !res.applied) handleRasterRefused(res.reason);
+    }
   },
   runFrame(buttons, ax, ay) {
     if (!this.core) return null;
@@ -1249,10 +1573,33 @@ const netplayUi = {
     }, extra || {});
   },
   onStatus(stateName, text) {
+    const activeStates =
+      ['connecting', 'waiting', 'transferring', 'handshake', 'playing'];
+    const wasActive = activeStates.includes(this.state);
     this.state = stateName;
     els.netplayStatus.textContent = text;
     setStatus(text);
-    const active = ['connecting', 'waiting', 'transferring', 'handshake', 'playing'].includes(stateName);
+    const active = activeStates.includes(stateName);
+    /* Netplay não liga raster GPU (hash de fb da CPU): desde o
+       conectar desliga no core single-thread (no worker, o
+       np-prepare/np-begin fazem o mesmo); ao sair, reaplica o
+       pedido do F9. O eixo raster em si não muda — o overlay
+       declara a força enquanto a sala está ativa. */
+    if (active && !wasActive) {
+      if (state.threadMode !== 'worker' &&
+          singleHost.core && singleHost.core.setGpuRaster) {
+        singleHost.core.setGpuRaster(false);
+      }
+      if (state.axes.raster === 'gpu') {
+        state.rasterNote =
+          'netplay: raster CPU (hash de fb), GPU não ligado';
+      }
+    } else if (wasActive && !active) {
+      if (state.rasterNote.indexOf('netplay:') === 0) {
+        state.rasterNote = '';
+      }
+      sendRasterToCore();
+    }
     els.btnNetplayCreate.disabled = active;
     els.btnNetplayConnect.disabled = active;
     if (els.netplayPlayers) els.netplayPlayers.disabled = active;
@@ -1427,6 +1774,11 @@ const netplayUi = {
   },
   disconnect() {
     if (this.session) { this.session.disconnect(); this.session = null; }
+    this.state = 'idle';
+    /* Saiu da sala: volta o raster pedido no F9 (no worker o
+       np-end reaplica; aqui garante o single-thread também). */
+    if (state.rasterNote.indexOf('netplay:') === 0) state.rasterNote = '';
+    sendRasterToCore();
     this.renderTransfer(null);
     // Jogo temporário recebido: meta sai da memória ao desconectar
     // (o core segue rodando local, mas nada dele fica p/ reenviar).
@@ -1567,6 +1919,7 @@ function makeWasmCoreHere(instance, system, host) {
     return ptr;
   };
   const free = (ptr, len) => { if (typeof ex.emu_free === 'function') ex.emu_free(ptr, len); };
+  let rasterApplied = false; // eixo F9 aplicado neste core
   return {
     kind: 'wasm',
     open(gameBytes, biosBytes) {
@@ -1584,6 +1937,24 @@ function makeWasmCoreHere(instance, system, host) {
     setInput(player, buttons, ax, ay) {
       if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
     },
+    /* Eixo F9 (single-thread): mesmo contrato do worker. Ligado
+       e aplicado, emu_run_frame não rasteriza na CPU e o estado
+       vale do próximo quadro emulado. */
+    setGpuRaster(on) {
+      if (typeof ex.emu_gpu_raster_set_enabled !== 'function' ||
+          !window.GpuRaster) {
+        rasterApplied = false;
+        return { applied: false, kind: 0,
+          reason: 'core sem exports emu_gpu_raster_* (wasm antigo?)' };
+      }
+      rasterApplied = ex.emu_gpu_raster_set_enabled(on ? 1 : 0) === 1;
+      const kind = typeof ex.emu_gpu_raster_kind === 'function'
+        ? ex.emu_gpu_raster_kind() | 0 : 0;
+      return { applied: rasterApplied,
+        kind: rasterApplied ? kind : 0,
+        reason: rasterApplied || !on ? ''
+          : 'raster GPU indisponível neste sistema (só SNES/NES)' };
+    },
     netplay: window.Netplay ? window.Netplay.makeWasmNetplayCore(ex) : null,
     /* Refresh do sistema (NTSC/PAL/placa) p/ o pacing; sem o
        export, pacing.js cai na tabela do sistema. */
@@ -1596,15 +1967,38 @@ function makeWasmCoreHere(instance, system, host) {
       const t1 = performance.now();
       return this.publishFrame(t0, t1);
     },
-    /* Só copia framebuffer+áudio do último quadro (tick do
-       netplay já rodou a emulação dentro do wasm). */
+    /* Copia o último quadro p/ apresentação: fb CPU, ou o estado
+       do raster GPU quando aplicado (F9; fora do netplay — lá o
+       raster é forçado CPU antes do tick). Áudio sempre. */
     publishFrame(t0, t1) {
-      const w = Math.min(ex.emu_framebuffer_width() | 0, MAX_W);
-      const h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
-      const stride = typeof ex.emu_framebuffer_stride === 'function' ? ex.emu_framebuffer_stride() | 0 : w * 4;
-      const src = new Uint8Array(memory.buffer, ex.emu_framebuffer_ptr() >>> 0, stride * h);
-      if (stride === w * 4) host.fb.set(src.subarray(0, w * h * 4));
-      else for (let y = 0; y < h; y++) host.fb.set(src.subarray(y * stride, y * stride + w * 4), y * w * 4);
+      let w = Math.min(ex.emu_framebuffer_width() | 0, MAX_W);
+      let h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
+      let gpuState = null;
+      let copyUs = 0;
+      if (rasterApplied && !netplayActive()) {
+        const tCopy = performance.now();
+        gpuState = GR.readStateFromWasm(ex);
+        copyUs = Math.round((performance.now() - tCopy) * 1000);
+        if (gpuState) {
+          w = gpuState.width;
+          h = gpuState.height;
+        } else {
+          /* Estado não veio: desliga e cai p/ CPU declarado do
+             próximo quadro (este sai com o fb anterior). */
+          rasterApplied = false;
+          if (typeof ex.emu_gpu_raster_set_enabled === 'function') {
+            ex.emu_gpu_raster_set_enabled(0);
+          }
+          handleRasterRefused('estado do raster GPU não veio do ' +
+            'core — voltando p/ raster CPU wasm');
+        }
+      }
+      if (!gpuState) {
+        const stride = typeof ex.emu_framebuffer_stride === 'function' ? ex.emu_framebuffer_stride() | 0 : w * 4;
+        const src = new Uint8Array(memory.buffer, ex.emu_framebuffer_ptr() >>> 0, stride * h);
+        if (stride === w * 4) host.fb.set(src.subarray(0, w * h * 4));
+        else for (let y = 0; y < h; y++) host.fb.set(src.subarray(y * stride, y * stride + w * 4), y * w * 4);
+      }
       if (typeof ex.emu_audio_ptr === 'function' && typeof ex.emu_audio_frames === 'function') {
         const frames = Math.max(0, ex.emu_audio_frames() | 0);
         if (frames > 0) {
@@ -1612,9 +2006,11 @@ function makeWasmCoreHere(instance, system, host) {
           audio.pushChunk(samples, typeof ex.emu_audio_rate === 'function' ? ex.emu_audio_rate() : 48000);
         }
       }
-      return { w, h,
+      return { w, h, gpuState, copyUs,
+        rasterKind: gpuState ? gpuState.kind : 0,
         emuUs: typeof ex.emu_emu_us === 'function' ? ex.emu_emu_us() | 0 : Math.round((t1 - t0) * 1000),
-        renderUs: typeof ex.emu_render_us === 'function' ? ex.emu_render_us() | 0 : 0 };
+        renderUs: gpuState ? 0
+          : typeof ex.emu_render_us === 'function' ? ex.emu_render_us() | 0 : 0 };
     }
   };
 }
@@ -1627,6 +2023,10 @@ function makeDemoCoreHere(host) {
     netplay: null,
     open() { frame = 0; },
     setInput(player, b) { if (player === 0) buttons = b; },
+    setGpuRaster() {
+      return { applied: false, kind: 0,
+        reason: 'demonstração sem core wasm: raster CPU' };
+    },
     targetFps() { return 60; }, // demo: 800 amostras/quadro a 48 kHz
     runFrame() {
       const t0 = performance.now();
@@ -1647,7 +2047,9 @@ function makeDemoCoreHere(host) {
       }
       audio.pushChunk(new Float32Array(800 * 2), 48000);
       const t2 = performance.now();
-      return { w: W, h: H, emuUs: Math.round((t1 - t0) * 1000), renderUs: Math.round((t2 - t1) * 1000) };
+      return { w: W, h: H, gpuState: null, rasterKind: 0,
+        emuUs: Math.round((t1 - t0) * 1000),
+        renderUs: Math.round((t2 - t1) * 1000) };
     }
   };
 }
@@ -1693,8 +2095,20 @@ const workerHost = {
       if (msg.type === 'opened') {
         state.coreKind = msg.kind;
         setStatus((msg.kind === 'wasm' ? 'rodando: ' : 'DEMONSTRAÇÃO (sem core wasm): ') +
-          state.gameName + ' [' + msg.system + ']');
+          state.gameName + ' [' + msg.system + '] · raster ' +
+          (msg.rasterApplied ? 'GPU WebGPU (compute) [F9]'
+            : 'CPU wasm [F9]') +
+          ' · apresentação ' +
+          GR.presenterLabel(state.axes, state.activePresenterId) +
+          ' [Shift+F9]');
+        /* Pedido GPU recusado na abertura: eixo raster cai p/
+           CPU declarado, apresentação intacta. */
+        if (msg.rasterWanted && !msg.rasterApplied && !netplayActive()) {
+          handleRasterRefused(msg.rasterReason);
+        }
         workerHost._settleOpenWaiters(null);
+      } else if (msg.type === 'gpu-raster-status') {
+        handleRasterStatus(msg.wanted, msg.applied, msg.reason);
       } else if (msg.type === 'demo') {
         state.coreKind = 'demo';
         setStatus(msg.text);
@@ -1726,8 +2140,14 @@ const workerHost = {
     const biosBuffer = biosBytes ? biosBytes.slice().buffer : null;
     const transfer = biosBuffer ? [gameBuffer, biosBuffer] : [gameBuffer];
     state.lastFrameSeq = -1;
+    state.lastFrame = null;
+    /* Eixo F9 p/ este jogo: pedido + aplicar já (fora do
+       netplay). No netplay o pedido fica guardado no worker e
+       só aplica depois do np-end. */
     this.worker.postMessage(
-      { type: 'open', system, game: gameBuffer, bios: biosBuffer, wasmUrls }, transfer);
+      { type: 'open', system, game: gameBuffer, bios: biosBuffer, wasmUrls,
+        gpuRasterWanted: state.axes.raster === 'gpu',
+        gpuRasterApply: !netplayActive() }, transfer);
   },
   setPaused(paused) { this.worker.postMessage({ type: 'pause', paused }); },
   resetPacing() { if (this.worker) this.worker.postMessage({ type: 'reset-pacing' }); },
@@ -1736,24 +2156,46 @@ const workerHost = {
     Atomics.store(this.input, 1, Math.round(ax * 1000));
     Atomics.store(this.input, 2, Math.round(ay * 1000));
   },
-  /* Se há quadro novo, copia p/ staging comum e devolve tempos; senão null. */
+  /* Se há quadro novo, copia p/ staging comum e devolve tempos;
+     senão null. Quadro de raster GPU (header [12]=kind>0): a
+     região do fb traz o ESTADO empacotado ([13]=bytes) e o
+     retorno traz gpuState desempacotado (views do staging —
+     writeBuffer copia na hora; readback copia antes do await).
+     Se o worker publicar outro quadro no meio da cópia, relê o
+     mais novo (máx. 2 tentativas) em vez de misturar dois. */
   pollFrame() {
-    const seq = Atomics.load(this.header, 0);
-    if (seq === state.lastFrameSeq) return null;
-    state.lastFrameSeq = seq;
-    const w = Math.min(Atomics.load(this.header, 1), MAX_W);
-    const h = Math.min(Atomics.load(this.header, 2), MAX_H);
-    if (w <= 0 || h <= 0) return null;
-    this.staging.set(this.fbSab.subarray(0, w * h * 4));
-    return { fb: this.staging, w, h,
-             emuUs: Atomics.load(this.header, 3),
-             renderUs: Atomics.load(this.header, 4),
-             // pacing (contrato worker.js): [9] alvo Hz x100,
-             // [10] dívida de catch-up descartada, [11] quadros
-             // emulados no total (fps do jogo, não do display)
-             targetHz: Atomics.load(this.header, 9) / 100,
-             droppedFrames: Atomics.load(this.header, 10),
-             emulatedTotal: Atomics.load(this.header, 11) };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const seq = Atomics.load(this.header, 0);
+      if (seq === state.lastFrameSeq) return null;
+      const w = Math.min(Atomics.load(this.header, 1), MAX_W);
+      const h = Math.min(Atomics.load(this.header, 2), MAX_H);
+      if (w <= 0 || h <= 0) { state.lastFrameSeq = seq; return null; }
+      const rasterKind = Atomics.load(this.header, 12) | 0;
+      const stateBytes = rasterKind
+        ? Math.min(Atomics.load(this.header, 13) | 0, this.staging.length)
+        : 0;
+      const bytes = rasterKind ? stateBytes : w * h * 4;
+      if (bytes <= 0) { state.lastFrameSeq = seq; return null; }
+      this.staging.set(this.fbSab.subarray(0, bytes));
+      if (Atomics.load(this.header, 0) !== seq && attempt === 0) {
+        continue; // quadro novo no meio: pega ele inteiro
+      }
+      state.lastFrameSeq = Atomics.load(this.header, 0);
+      const gpuState = rasterKind
+        ? GR.unpackState(this.staging.subarray(0, stateBytes),
+            rasterKind, h)
+        : null;
+      return { fb: this.staging, w, h, gpuState, rasterKind,
+               emuUs: Atomics.load(this.header, 3),
+               renderUs: Atomics.load(this.header, 4),
+               // pacing (contrato worker.js): [9] alvo Hz x100,
+               // [10] dívida de catch-up descartada, [11] quadros
+               // emulados no total (fps do jogo, não do display)
+               targetHz: Atomics.load(this.header, 9) / 100,
+               droppedFrames: Atomics.load(this.header, 10),
+               emulatedTotal: Atomics.load(this.header, 11) };
+    }
+    return null;
   }
 };
 
@@ -1871,6 +2313,12 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
   }
   state.paused = false;
   resetPacingCounters(); // jogo novo: deadline e contadores do zero
+  /* Eixo F9 p/ este sistema (GPU onde existe, ou a preferência
+     do usuário); eixo de apresentação fica como está. */
+  refreshAxesForSystem(system);
+  state.lastFrame = null;
+  state.frameToken++;
+  state.readbackSkipped = 0;
   els.btnPause.textContent = '⏸ Pausar';
   setStatus('abrindo ' + name + ' [' + system + ']…');
 
@@ -2248,31 +2696,41 @@ let overlayAt = 0;
 function updateOverlay(now) {
   if (now - overlayAt < 250) return;
   overlayAt = now;
-  const total = state.emuMs + state.renderMs + state.apresMs;
   const p = activePresenter();
-  const path = p && p.ok
-    ? p.label + ' · ' + (state.presentMode === 'auto' ? 'automático' : 'manual F9') +
-      (p.benchMs !== null && p.benchMs !== undefined
-        ? ' (bancada ' + PS.formatMs(p.benchMs) + ' ms)' : '')
-    : 'sem caminho de apresentação';
+  const bench = p && p.ok && p.benchMs !== null && p.benchMs !== undefined
+    ? ' · bancada apres ' + PS.formatMs(p.benchMs) + ' ms' : '';
   const thread = state.threadMode === 'worker'
     ? 'worker+SAB (crossOriginIsolated)'
     : 'SINGLE-THREAD (sem COOP/COEP)';
   const core = state.coreKind === 'wasm' ? 'core wasm'
     : state.coreKind === 'demo' ? 'DEMO sem core wasm'
     : state.coreKind;
+  /* Dois estados + emu+render+apres=total (gpu-raster.js), com
+     readback nomeado quando o raster GPU apresenta fora do
+     WebGPU. Nota de força/recusa (netplay, core) vai declarada. */
   els.overlay.textContent =
-    path + ' · ' + (state.stretch ? 'esticado' : 'original') + ' nearest' +
-    (state.paused ? ' · PAUSADO' : '') + '\n' +
-    'emu ' + fmtMs(state.emuMs) + ' + render ' + fmtMs(state.renderMs) +
-    ' + apres ' + fmtMs(state.apresMs) + ' = ' + fmtMs(total) + ' ms' +
-    (state.apresKind ? ' (apres: ' + state.apresKind + ')' : '') + '\n' +
+    GR.overlayText({
+      axes: state.axes,
+      activePresenter: state.activePresenterId,
+      emuMs: state.emuMs, renderMs: state.renderMs,
+      apresMs: state.apresMs,
+      renderKind: state.renderKind || undefined,
+      readbackMs: state.readbackMs
+    }) +
+    (state.apresKind ? ' (apres: ' + state.apresKind + ')' : '') +
+    bench + '\n' +
+    (state.rasterNote ? state.rasterNote + '\n' : '') +
+    (state.readbackSkipped
+      ? 'readback ocupado: ' + state.readbackSkipped +
+        ' apresentação(ões) pulada(s), emulação no ritmo\n' : '') +
     'jogo ' + state.gameFps.toFixed(1).replace('.', ',') + ' fps' +
     (state.targetHz ? ' (alvo ' + PACING.formatHz(state.targetHz, 2) + ' Hz)' : '') +
     ' · display ' + (state.displayHz ? state.displayHz + ' Hz' : '— Hz') +
     (state.droppedFrames ? ' · atraso descartado ' + state.droppedFrames + ' quadro(s)' : '') +
     ' · ' + (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
-    ' · ' + core + ' · raster CPU wasm\n' +
+    ' · ' + (state.stretch ? 'esticado' : 'original') + ' nearest' +
+    (state.paused ? ' · PAUSADO' : '') +
+    ' · ' + core + '\n' +
     (netplayUi.state === 'playing' && netplayUi.stats
       ? 'netplay ' + ((netplayUi.stats.effectiveTransport ||
           netplayUi.stats.transport) === 'webrtc' ? 'WebRTC P2P'
@@ -2336,12 +2794,18 @@ function mainLoop(now) {
       if (npRan === null) {
         const r = singleHost.runFrame(buttons, inputState.ax, inputState.ay);
         if (r) {
-          frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+          frame = { fb: singleHost.fb, w: r.w, h: r.h,
+            gpuState: r.gpuState || null, rasterKind: r.rasterKind || 0,
+            copyUs: r.copyUs || 0,
+            emuUs: r.emuUs, renderUs: r.renderUs };
           emulatedNow += 1;
         }
       } else if (npRan > 0) {
         const r = singleHost.core.publishFrame(performance.now(), performance.now());
-        frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+        frame = { fb: singleHost.fb, w: r.w, h: r.h,
+          gpuState: r.gpuState || null, rasterKind: r.rasterKind || 0,
+            copyUs: r.copyUs || 0,
+          emuUs: r.emuUs, renderUs: r.renderUs };
         emulatedNow += npRan;
       }
       // npRan === 0: stall/buffer do lockstep — segura o último
@@ -2353,43 +2817,112 @@ function mainLoop(now) {
   }
 
   if (frame) {
-    const apres = presentFrame(frame.fb, frame.w, frame.h);
-    state.fbW = frame.w;
-    state.fbH = frame.h;
-    state.lastFrameFb = frame.fb;
-    state.emuMs = ema(state.emuMs, frame.emuUs / 1000, 0.12);
-    state.renderMs = ema(state.renderMs, frame.renderUs / 1000, 0.12);
-    state.apresMs = ema(state.apresMs, apres.ms, 0.12);
-    state.apresKind = apres.kind;
+    /* Apresenta pelo kind DO QUADRO, não pelo eixo atual: no
+       quadro da troca do F9 o fb CPU anterior ainda apresenta
+       uma vez, e o estado GPU vale do próximo quadro emulado. */
+    if (frame.gpuState) {
+      const r = presentGpuFrame(frame);
+      if (r) {
+        state.fbW = frame.w;
+        state.fbH = frame.h;
+        state.emuMs = ema(state.emuMs, frame.emuUs / 1000, 0.12);
+        state.renderMs = ema(state.renderMs, r.renderMs, 0.12);
+        state.renderKind = r.renderKind;
+        state.readbackMs = r.readbackMs;
+        state.apresMs = ema(state.apresMs, r.apresMs, 0.12);
+        state.apresKind = r.apresKind;
+      }
+      /* r null = readback async/ocupado/erro: ms atualizam na
+         conclusão (ou ficam), pacing não espera nada aqui. */
+    } else {
+      const apres = presentFrame(frame.fb, frame.w, frame.h);
+      state.fbW = frame.w;
+      state.fbH = frame.h;
+      state.lastFrame = { type: 'fb', fb: frame.fb, w: frame.w, h: frame.h };
+      state.emuMs = ema(state.emuMs, frame.emuUs / 1000, 0.12);
+      state.renderMs = ema(state.renderMs, frame.renderUs / 1000, 0.12);
+      state.renderKind = 'CPU wasm';
+      state.readbackMs = null;
+      state.apresMs = ema(state.apresMs, apres.ms, 0.12);
+      state.apresKind = apres.kind;
+    }
   }
   updateOverlay(now);
 }
 
 /* ================================================================== */
-/* UI: F9/F10/F11, arrastar, clicar, BIOS, toque                      */
+/* UI: F9/Shift+F9/F10/F11, arrastar, clicar, BIOS, toque            */
 /* ================================================================== */
-/* F9 cicla: automático -> cada caminho suportado, na ordem da
-   cadeia (WebGPU -> WebGL2 -> WebGL1 -> Canvas2D) -> automático.
-   Com um caminho só, avisa e não mexe. */
-function toggleRenderMode() {
-  const supported = supportedPresenterIds();
-  if (supported.length <= 1) {
-    setStatus('F9: só há ' + (supported.length
-      ? PS.label(supported[0]) : 'nenhum caminho') +
-      ' de apresentação neste aparelho — nada para alternar');
+/* F9: alterna SÓ o raster (CPU wasm ⇄ GPU WebGPU compute).
+   Indisponível (outro sistema, sem WebGPU, netplay): declara e
+   não mexe em eixo nenhum — apresentação intacta. Ligar vale a
+   partir do próximo quadro emulado. */
+function toggleRasterAxis() {
+  if (netplayActive()) {
+    setStatus('raster GPU não liga no netplay (lockstep confere o ' +
+      'framebuffer da CPU) — raster segue CPU wasm na partida e ' +
+      'apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId) +
+      ' [Shift+F9]');
     return;
   }
-  const next = PS.nextPresentMode(state.presentMode, supported);
-  state.presentMode = next;
-  state.activePresenterId = next === 'auto' ? state.autoPresenterId : next;
+  const r = GR.toggleRaster(state.axes, {
+    kind: rasterKindForSystem(state.system),
+    webgpu: webgpuRasterAvailable()
+  });
+  if (!r.changed) {
+    setStatus(r.notice + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId) +
+      ' [Shift+F9]');
+    return;
+  }
+  state.axes = r.axes;
+  state.rasterPreference = r.axes.raster;
+  state.rasterNote = '';
+  state.frameToken++; // readback velho não apresenta por cima
+  state.readbackSkipped = 0;
+  applyPresentation();
+  if (sendRasterToCore()) {
+    setStatus(r.notice + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId) +
+      ' [Shift+F9]' +
+      (GR.needsReadback(state.axes, state.activePresenterId)
+        ? ' · readback GPU->CPU declarado no overlay' : ''));
+  }
+  /* Recusa do core (single na hora, worker por status) já
+     declarou e voltou o eixo p/ CPU sem tocar na apresentação. */
+}
+/* Shift+F9: cicla SÓ a apresentação automática -> Canvas2D ->
+   WebGL1 -> WebGL2 -> WebGPU (suportados) -> automática.
+   Raster intacto, inclusive GPU com readback ao sair do WebGPU. */
+function cyclePresenterAxis() {
+  const r = GR.cyclePresenter(state.axes, supportedPresenterIds());
+  setPresenterAxis(r.axes.presenter, r.notice);
+}
+/* Seletor de apresentação: escolha direta, mesmo eixo. */
+function setPresenterAxis(id, notice) {
+  if (id !== 'auto' && !(presenters[id] && presenters[id].ok)) {
+    setStatus('apresentação ' + PS.label(id) +
+      ' indisponível neste aparelho — segue ' +
+      GR.presenterLabel(state.axes, state.activePresenterId) +
+      ' · raster intacto: ' + GR.rasterLabel(state.axes) + ' [F9]');
+    applyPresentation(); // seletor volta p/ o valor real
+    return;
+  }
+  state.axes = Object.assign({}, state.axes, { presenter: id });
+  state.presentMode = id;
+  state.activePresenterId = id === 'auto'
+    ? (state.autoPresenterId || state.activePresenterId) : id;
+  state.frameToken++;
+  state.readbackSkipped = 0;
   applyPresentation();
   repaintLastFrame();
-  const p = activePresenter();
-  setStatus('apresentação: ' + (p ? p.label : '—') +
-    (next === 'auto'
-      ? ' (automático, capacidade+ms de bancada)'
-      : ' (manual; F9 de novo continua o ciclo)') +
-    ' · raster continua CPU wasm [F9]');
+  setStatus((notice || ('apresentação: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId) +
+      ' [Shift+F9]')) +
+    ' · raster intacto: ' + GR.rasterLabel(state.axes) + ' [F9]' +
+    (GR.needsReadback(state.axes, state.activePresenterId)
+      ? ' · readback GPU->CPU declarado no overlay' : ''));
 }
 function toggleAspect() {
   state.stretch = !state.stretch;
@@ -2468,7 +3001,10 @@ function wireUi() {
     if (file) openGameFile(file);
   });
 
-  els.btnRender.addEventListener('click', toggleRenderMode);
+  els.btnRaster.addEventListener('click', toggleRasterAxis);
+  els.btnPresenter.addEventListener('click', cyclePresenterAxis);
+  els.selPresenter.addEventListener('change', () =>
+    setPresenterAxis(els.selPresenter.value));
   els.btnAspect.addEventListener('click', toggleAspect);
   $('btn-full').addEventListener('click', toggleFullscreen);
   els.btnPause.addEventListener('click', togglePause);
@@ -2530,9 +3066,18 @@ function wireUi() {
   $('btn-panel-close').addEventListener('click', () => { els.panel.hidden = true; });
 
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'F9') { e.preventDefault(); toggleRenderMode(); return; }
-    if (e.code === 'F10') { e.preventDefault(); toggleAspect(); return; }
-    if (e.code === 'F11') { e.preventDefault(); toggleFullscreen(); return; }
+    /* F9 = raster, Shift+F9 = apresentação (eixos separados).
+       Shift sozinho continua Select do jogo (KEY_BITS abaixo). */
+    if (e.code === 'F9') {
+      e.preventDefault();
+      if (!e.repeat) {
+        if (e.shiftKey) cyclePresenterAxis();
+        else toggleRasterAxis();
+      }
+      return;
+    }
+    if (e.code === 'F10') { e.preventDefault(); if (!e.repeat) toggleAspect(); return; }
+    if (e.code === 'F11') { e.preventDefault(); if (!e.repeat) toggleFullscreen(); return; }
     const bit = KEY_BITS[e.code];
     if (bit !== undefined) {
       if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
@@ -2629,10 +3174,15 @@ async function init() {
     ' · automático: ' + (choice ? choice.label : 'nenhum caminho') +
     ' · thread: ' +
     (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)') +
-    ' · raster CPU wasm · ' + WASM_DETECT.label +
+    ' · raster: ' + (gpuRaster
+      ? 'GPU WebGPU (compute) no SNES/NES, CPU wasm nos demais [F9]'
+      : 'CPU wasm (raster GPU indisponível' +
+        (gpuRasterError ? ': ' + gpuRasterError : ': sem WebGPU') + ') [F9]') +
+    ' · ' + WASM_DETECT.label +
     (OLD_IOS ? ' · iOS antigo: teto de jogo ' + (MAX_GAME_BYTES / 1048576) + ' MB' : '');
   setStatus('apresentação automática: ' + (choice ? choice.label : 'nenhum caminho') +
-    ' — ' + summary + ' · F9 alterna quando há mais de um caminho');
+    ' — ' + summary +
+    ' · F9 alterna o raster (CPU/GPU), Shift+F9 a apresentação');
   requestAnimationFrame(mainLoop);
 }
 

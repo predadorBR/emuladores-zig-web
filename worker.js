@@ -3,10 +3,12 @@
  * Roda o core wasm32-freestanding fora da thread principal e publica cada
  * quadro num SharedArrayBuffer (framebuffer + ring de áudio + cabeçalho),
  * no mesmo espírito dos rings SPSC do desktop. A thread principal (app.js)
- * só apresenta e coleta entrada. O raster é CPU, aqui no core wasm; a
- * apresentação na thread principal é só upload + escala nearest, na
- * cadeia WebGPU -> WebGL2 -> WebGL1 -> Canvas2D (seleção automática por
- * capacidade+ms, F9 cicla) — nenhum caminho desenha o jogo na GPU.
+ * apresenta e coleta entrada. Dois eixos independentes: F9 = raster
+ * (CPU wasm aqui, ou GPU WebGPU compute na thread principal p/ SNES/NES —
+ * ligado, o core não rasteriza e este worker publica o ESTADO por
+ * scanline no lugar do fb); Shift+F9 = apresentação (upload + escala
+ * nearest, cadeia WebGPU -> WebGL2 -> WebGL1 -> Canvas2D, seleção
+ * automática por capacidade+ms). Um eixo nunca mexe no outro.
  *
  * Layout do SAB — CONTRATO com app.js e audio-worklet.js, não mudar um lado só:
  *   0        Int32Array cabeçalho[64]:
@@ -19,6 +21,12 @@
  *              [8] taxa de áudio do core (Hz)  [9] fps alvo x100
  *              [10] dívida de catch-up descartada (quadros, total)
  *              [11] quadros emulados (total; fps do jogo no overlay)
+ *              [12] rasterKind do quadro: 0 = fb CPU na região do fb,
+ *                   1 = estado SNES, 2 = estado NES (raster GPU;
+ *                   estado empacotado na região do fb, ver
+ *                   gpu-raster.js packState/unpackState)
+ *              [13] bytes do estado GPU (kind>0; senão 0)
+ *              [14] raster GPU aplicado no core (0/1)
  *   256      Int32Array entrada[64]: [0] botões P1, [1] eixo X x1000, [2] eixo Y x1000,
  *              [3] botões P2, [4] eixo X P2 x1000, [5] eixo Y P2 x1000
  *   4096     framebuffer RGBA8888, no máximo MAX_W x MAX_H
@@ -33,10 +41,21 @@
  *   emu_reset(), emu_close() [opcionais]
  * Imports que a casca oferece: env.emu_log(ptr,len), env.emu_now_ms()->f64.
  *
+ * Raster GPU (mensagem {type:'gpu-raster', on} do app, eixo F9):
+ * emu_gpu_raster_set_enabled(1) aplicado (retorno 1, SNES/NES) faz
+ * emu_run_frame pular o raster CPU (renderUs=0) e o estado vale a
+ * partir do PRÓXIMO quadro emulado — o quadro já publicado continua
+ * fb CPU e a main o apresenta uma vez. Recusado (0: outro sistema,
+ * core antigo/demo), segue CPU e o worker avisa em
+ * {type:'gpu-raster-status'} sem tocar na apresentação. Netplay:
+ * nunca liga (lockstep rasteriza CPU p/ o hash de fb) — np-begin
+ * força CPU e np-end reaplica o pedido do F9.
+ *
  * Sem emulator*.wasm ao lado da página, roda o padrão de demonstração
  * (declarado no overlay) — serve para provar F9/F10/F11/entrada/ms sem core.
  */
 'use strict';
+try { importScripts('gpu-raster.js'); } catch (e) { /* sem gpu-raster.js: raster CPU declarado */ }
 try { importScripts('pacing.js'); } catch (e) { /* fallback mínimo abaixo */ }
 try { importScripts('compat.js'); } catch (e) { /* sem compat: só .wasm cru */ }
 try { importScripts('netplay.js'); } catch (e) { /* sem netplay.js: netplay declarado indisponível */ }
@@ -114,6 +133,30 @@ var audioWrite = 0;       // quadros de áudio escritos desde o início (monotô
    local -> DataChannel) e np-in (DataChannel -> core). */
 var npPlaying = false;
 var npStatsTick = 0;
+/* Eixo F9 (raster): pedido do usuário x aplicado no core. Pedido
+   sobrevive a troca de jogo e ao netplay (que força CPU enquanto
+   joga); aplicado é o que o core confirmou (SNES/NES). */
+var rasterWanted = false;
+var rasterApplied = false;
+var rasterKind = 0; // kind do último quadro publicado (header [12])
+
+function postRasterStatus(reason) {
+  post('gpu-raster-status', {
+    wanted: rasterWanted, applied: rasterApplied,
+    kind: rasterKind, reason: reason || ''
+  });
+}
+/* Aplica o pedido no core atual (ou desliga). Retorna aplicado.
+   Sem core ainda: só guarda o pedido p/ a abertura. */
+function applyRasterWanted() {
+  if (!core) { rasterApplied = false; return false; }
+  var want = rasterWanted && !npPlaying;
+  var res = core.setGpuRaster ? core.setGpuRaster(want)
+    : { applied: false, kind: 0, reason: 'core sem raster GPU' };
+  rasterApplied = !!res.applied;
+  if (!rasterApplied) rasterKind = 0;
+  return rasterApplied;
+}
 
 function post(type, data) {
   var msg = data || {};
@@ -123,8 +166,12 @@ function post(type, data) {
 function log(text) { post('log', { text: String(text) }); }
 
 function netplayDisconnect() {
+  var wasPlaying = npPlaying;
   if (npPlaying && core && core.netplay) { try { core.netplay.end(); } catch (e) { /* ok */ } }
   npPlaying = false;
+  /* Fim do netplay: volta o raster pedido no F9 (durante a partida
+     foi CPU p/ o hash de fb). Estado GPU vale do próximo quadro. */
+  if (wasPlaying) { applyRasterWanted(); postRasterStatus(''); }
 }
 function npReply(id, value, transfer) {
   var msg = { type: 'np-reply', id: id, value: value };
@@ -134,6 +181,13 @@ function npHandle(msg) {
   var np = core && core.netplay;
   try {
     if (msg.type === 'np-prepare') {
+      /* Netplay não liga raster GPU desde o prepare (o pedido
+         do F9 fica guardado e volta no np-end). */
+      if (core && core.setGpuRaster) core.setGpuRaster(false);
+      rasterApplied = false;
+      rasterKind = 0;
+      postRasterStatus(rasterWanted
+        ? 'netplay: raster CPU (hash de fb), GPU não ligado' : '');
       npReply(msg.id, np ? { supported: np.supported(), gameHash: np.gameHashHex() }
                          : { supported: false, gameHash: '' });
     } else if (msg.type === 'np-hello') {
@@ -145,9 +199,18 @@ function npHandle(msg) {
         !!msg.checkFramebuffer, msg.playerCount || 2));
     } else if (msg.type === 'np-begin') {
       // Adaptativo do core desligado: controlador JS (main) manda.
+      /* Netplay não liga raster GPU: desliga ANTES do primeiro
+         quadro lockstep (hash de fb é do raster CPU). O pedido
+         do F9 fica guardado e volta no np-end. */
+      if (core && core.setGpuRaster) core.setGpuRaster(false);
+      rasterApplied = false;
+      rasterKind = 0;
       var code = np.begin(msg.player, msg.delay, false,
         !!msg.checkFramebuffer, msg.playerCount || 2);
       npPlaying = code === 0;
+      if (!npPlaying) applyRasterWanted(); // begin recusado: volta o F9
+      postRasterStatus(npPlaying
+        ? 'netplay: raster CPU (hash de fb), GPU não ligado' : '');
       npReply(msg.id, code);
     } else if (msg.type === 'np-end') {
       netplayDisconnect();
@@ -207,6 +270,22 @@ function makeWasmCore(instance, systemName) {
     setInput: function (player, buttons, ax, ay) {
       if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
     },
+    /* Eixo F9: pede raster GPU ao core. Aplicado só SNES/NES com
+       exports emu_gpu_raster_*; recusado = CPU declarado, sem
+       tocar na apresentação. O estado vale do próximo quadro. */
+    setGpuRaster: function (on) {
+      if (typeof ex.emu_gpu_raster_set_enabled !== 'function' ||
+          typeof GpuRaster === 'undefined') {
+        return { applied: false, kind: 0,
+          reason: 'core sem exports emu_gpu_raster_* (wasm antigo?)' };
+      }
+      var applied = ex.emu_gpu_raster_set_enabled(on ? 1 : 0) === 1;
+      var kind = typeof ex.emu_gpu_raster_kind === 'function'
+        ? ex.emu_gpu_raster_kind() | 0 : 0;
+      return { applied: applied, kind: applied ? kind : 0,
+        reason: applied || !on ? ''
+          : 'raster GPU indisponível neste sistema (só SNES/NES)' };
+    },
     netplay: (typeof Netplay !== 'undefined') ? Netplay.makeWasmNetplayCore(ex) : null,
     /* Roda 1 quadro e copia framebuffer+áudio para o SAB.
        Retorna {w,h,emuUs,renderUs,audioFrames}. */
@@ -219,21 +298,50 @@ function makeWasmCore(instance, systemName) {
     /* Só copia framebuffer+áudio do último quadro p/ o SAB (o
        tick do netplay já rodou a emulação dentro do wasm). */
     publish: function (t0, t1) {
-
       var w = Math.min(ex.emu_framebuffer_width() | 0, MAX_W);
       var h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
-      var stride = typeof ex.emu_framebuffer_stride === 'function'
-        ? (ex.emu_framebuffer_stride() | 0) : w * 4;
-      var ptr = ex.emu_framebuffer_ptr() >>> 0;
-      // memory.buffer pode ter sido realocado (memory.grow) durante o quadro:
-      var src = new Uint8Array(memory.buffer, ptr, stride * h);
-      if (stride === w * 4) {
-        fbView.set(src.subarray(0, w * h * 4));
-      } else {
-        for (var y = 0; y < h; y++) {
-          fbView.set(src.subarray(y * stride, y * stride + w * 4), y * w * 4);
+      var gpuKind = 0, gpuStateBytes = 0;
+
+      /* Raster GPU aplicado (F9, SNES/NES, fora do netplay): o
+         core não rasterizou na CPU; publica o estado por
+         scanline empacotado na região do fb do SAB (estado máx.
+         ~93 KiB << fb) p/ a main reconstruir no compute WebGPU.
+         renderUs vai 0 — quem mede render é a main. Se o estado
+         não vier, desliga o pedido aplicado e cai p/ CPU
+         declarado a partir do próximo quadro (este sai com o fb
+         anterior, um quadro só, sem tela morta). */
+      if (rasterApplied && !npPlaying &&
+          typeof GpuRaster !== 'undefined') {
+        var st = GpuRaster.readStateFromWasm(ex);
+        var need = st ? GpuRaster.stateBytes(st.kind, st.height) : 0;
+        if (st && need > 0 && need <= fbView.length) {
+          gpuStateBytes = GpuRaster.packState(fbView, st);
+          gpuKind = st.kind;
+          w = st.width;
+          h = st.height;
+        } else {
+          rasterApplied = false;
+          if (typeof ex.emu_gpu_raster_set_enabled === 'function')
+            ex.emu_gpu_raster_set_enabled(0);
+          postRasterStatus('estado do raster GPU não veio do core — ' +
+            'voltando p/ raster CPU wasm');
         }
       }
+      if (!gpuKind) {
+        var stride = typeof ex.emu_framebuffer_stride === 'function'
+          ? (ex.emu_framebuffer_stride() | 0) : w * 4;
+        var ptr = ex.emu_framebuffer_ptr() >>> 0;
+        // memory.buffer pode ter sido realocado (memory.grow) durante o quadro:
+        var src = new Uint8Array(memory.buffer, ptr, stride * h);
+        if (stride === w * 4) {
+          fbView.set(src.subarray(0, w * h * 4));
+        } else {
+          for (var y = 0; y < h; y++) {
+            fbView.set(src.subarray(y * stride, y * stride + w * 4), y * w * 4);
+          }
+        }
+      }
+      rasterKind = gpuKind;
 
       var audioFrames = 0;
       if (typeof ex.emu_audio_ptr === 'function' && typeof ex.emu_audio_frames === 'function') {
@@ -248,8 +356,11 @@ function makeWasmCore(instance, systemName) {
       // Tempos separados se o core os expõe; senão tudo é "emu" e render=0
       // (o overlay mostra assim mesmo — nada de inventar divisão).
       var emuUs = typeof ex.emu_emu_us === 'function' ? ex.emu_emu_us() | 0 : Math.round((t1 - t0) * 1000);
-      var renderUs = typeof ex.emu_render_us === 'function' ? ex.emu_render_us() | 0 : 0;
-      return { w: w, h: h, emuUs: emuUs, renderUs: renderUs, audioFrames: audioFrames };
+      var renderUs = gpuKind ? 0
+        : typeof ex.emu_render_us === 'function' ? ex.emu_render_us() | 0 : 0;
+      return { w: w, h: h, emuUs: emuUs, renderUs: renderUs,
+        audioFrames: audioFrames,
+        rasterKind: gpuKind, stateBytes: gpuStateBytes };
     },
     audioRate: function () {
       return typeof ex.emu_audio_rate === 'function' ? (ex.emu_audio_rate() | 0) || 48000 : 48000;
@@ -313,6 +424,10 @@ function makeDemoCore() {
     netplay: null,
     open: function () { frame = 0; },
     setInput: function (player, b) { if (player === 0) buttons = b; },
+    setGpuRaster: function () {
+      return { applied: false, kind: 0,
+        reason: 'demonstração sem core wasm: raster CPU' };
+    },
     runFrame: function () {
       var t0 = performance.now();
       frame++;
@@ -336,11 +451,13 @@ function makeDemoCore() {
       var silent = new Float32Array(800 * 2);
       writeAudioRing(silent, 800);
       var t2 = performance.now();
+      rasterKind = 0;
       return {
         w: W, h: H,
         emuUs: Math.round((t1 - t0) * 1000),
         renderUs: Math.round((t2 - t1) * 1000),
-        audioFrames: 800
+        audioFrames: 800,
+        rasterKind: 0, stateBytes: 0
       };
     },
     audioRate: function () { return 48000; },
@@ -367,6 +484,9 @@ function publishFrame(r, fps) {
   Atomics.store(header, 9, Math.round(fps * 100));
   Atomics.store(header, 10, pacer.totalDropped() | 0);
   Atomics.store(header, 11, emulatedTotal | 0);
+  Atomics.store(header, 12, r.rasterKind | 0);
+  Atomics.store(header, 13, r.stateBytes | 0);
+  Atomics.store(header, 14, rasterApplied ? 1 : 0);
   Atomics.add(header, 0, 1); // publica o quadro por último
   Atomics.notify(header, 0);
 }
@@ -450,9 +570,16 @@ self.onmessage = async function (ev) {
       audioView = new Float32Array(sab, AUDIO_OFFSET, AUDIO_FRAMES * 2);
       post('ready', {});
     } else if (msg.type === 'open') {
+      /* Pedido do eixo F9 p/ este jogo (gpuRasterWanted); em
+         netplay (jogo temporário do guest) o aplicado nasce CPU
+         e o pedido volta no np-end. */
+      if (typeof msg.gpuRasterWanted === 'boolean')
+        rasterWanted = msg.gpuRasterWanted;
       netplayDisconnect();
       stopLoop();
       if (core) { try { core.close(); } catch (e) { /* troca de jogo */ } core = null; }
+      rasterApplied = false;
+      rasterKind = 0;
       system = msg.system || 'snes';
       audioWrite = 0;
       emulatedTotal = 0;
@@ -460,6 +587,9 @@ self.onmessage = async function (ev) {
       Atomics.store(header, 5, 0);
       Atomics.store(header, 10, 0);
       Atomics.store(header, 11, 0);
+      Atomics.store(header, 12, 0);
+      Atomics.store(header, 13, 0);
+      Atomics.store(header, 14, 0);
       try {
         core = await loadWasmCore(system, msg.wasmUrls || []);
         Atomics.store(header, 7, 2);
@@ -470,8 +600,32 @@ self.onmessage = async function (ev) {
           ') — padrão de demonstração, nenhum jogo está rodando' });
       }
       core.open(new Uint8Array(msg.game), msg.bios ? new Uint8Array(msg.bios) : null);
-      post('opened', { kind: core.kind, system: system });
+      /* Liga o raster pedido ANTES do primeiro quadro: o estado
+         GPU já vale no quadro 1 (sem quadro CPU de troca). Em
+         netplay fica CPU declarado (applyRasterWanted trava). */
+      var rasterReason = '';
+      if (rasterWanted && msg.gpuRasterApply !== false &&
+          !npPlaying && core.setGpuRaster) {
+        var rr = core.setGpuRaster(true);
+        rasterApplied = !!rr.applied;
+        rasterReason = rr.reason || '';
+      }
+      post('opened', { kind: core.kind, system: system,
+        rasterWanted: rasterWanted, rasterApplied: rasterApplied,
+        rasterReason: rasterReason });
       startLoop();
+    } else if (msg.type === 'gpu-raster') {
+      /* Eixo F9 ao vivo: vale do próximo quadro emulado; o quadro
+         já publicado no SAB continua como está (fb CPU ou estado)
+         e a main apresenta pelo kind dele. No netplay o pedido
+         fica guardado, aplicado só depois do np-end. */
+      rasterWanted = !!msg.on;
+      var appliedNow = applyRasterWanted();
+      postRasterStatus(rasterWanted && !appliedNow
+        ? (npPlaying
+            ? 'netplay: raster CPU (hash de fb), GPU não ligado'
+            : 'raster GPU indisponível neste sistema/core — segue CPU wasm')
+        : '');
     } else if (msg.type && msg.type.indexOf('np-') === 0) {
       npHandle(msg);
     } else if (msg.type === 'pause') {

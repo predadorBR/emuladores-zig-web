@@ -71,9 +71,9 @@ button:active { transform: translateY(1px); }
 #stage canvas[hidden] { display: none; }
 
 /* overlay de ms: grande e legível, canto superior esquerdo.
-   A primeira linha nomeia o caminho de apresentação ativo
-   (WebGPU/WebGL2/WebGL1/Canvas2D, automático ou manual do F9);
-   pre-wrap p/ essa linha caber na tela estreita do tablet/celular. */
+   A primeira linha nomeia os dois eixos (raster do F9 +
+   apresentação do Shift+F9); pre-wrap p/ essa linha caber na
+   tela estreita do tablet/celular. */
 #overlay {
   position: absolute; top: 10px; left: 10px; z-index: 4;
   background: rgba(8, 10, 14, .82);
@@ -87,8 +87,14 @@ button:active { transform: translateY(1px); }
   max-width: calc(100% - 20px);
   overflow: hidden;
 }
-/* botão F9 mostra o caminho ativo: largura estável ao ciclar */
-#btn-render { min-width: 168px; }
+/* botões dos dois eixos: largura estável ao alternar/ciclar,
+   p/ a barra não pular; raster GPU ligado ganha destaque */
+#btn-raster { min-width: 230px; }
+#btn-raster[aria-pressed="true"] {
+  border-color: var(--accent-2); color: var(--accent-2);
+}
+#btn-presenter { min-width: 270px; }
+#sel-presenter { min-width: 132px; }
 #overlay .warn { color: var(--warn); }
 #overlay .err { color: var(--err); }
 
