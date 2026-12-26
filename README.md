@@ -21,8 +21,10 @@ Versão web compilada dos Emuladores Zig, publicada no GitHub Pages:
   **fallback relay declarado** na tela (nunca silencioso). Delay
   automático pelo RTT (opcional) ou manual 1–8; overlay vertical
   com latência por jogador.
-- Overlay de ms no padrão `emu + render + apres = total`, F9 CPU/GPU
-  (WebGPU), F10 original/esticado nearest, F11 tela cheia.
+- Overlay de ms no padrão `emu + render + apres = total`, F9 raster
+  CPU/GPU (WebGPU), Shift+F9 apresentação, F10 original/esticado
+  nearest, F11 tela cheia, F8 modo do overlay
+  (completo/resumido/oculto).
 - Sistemas: NES, SNES, Mega Drive, PS1, N64, Saturn, PSP, PS2 e
   arcades NeoGeo/Capcom/Konami/Galaga/UMK3 — interpretador na web
   (sem JIT nativo); Saturn/PS2 pedem BIOS apontada uma vez pelo usuário.
@@ -37,7 +39,7 @@ worker) os adiciona e recarrega uma vez para liberar
 SharedArrayBuffer/multithread. Sem service worker, roda no fallback
 single-thread declarado no overlay.
 
-Apresentação em cadeia automática por capacidade+ms: WebGPU → WebGL2 → WebGL1 → Canvas2D (F9 cicla). Raster CPU wasm; GPU é upload+escala nearest.
+Apresentação em cadeia automática por capacidade+ms: WebGPU → WebGL2 → WebGL1 → Canvas2D (Shift+F9 cicla só a apresentação). F9 alterna só o raster CPU wasm ⇄ GPU WebGPU (compute), padrão GPU onde existe: prontos SNES, NES, Mega Drive, Galaga, Neo Geo, Capcom CPS1, Konami e UMK3 (todos os arcades; UMK3 é scanout/conversão de paleta na GPU a partir dos índices capturados por linha — o guest já desenha framebuffer indexado na VRAM, não sobe framebuffer RGBA pronto da CPU). Fila do raster GPU: PS1 → N64 → PS2 → PSP → Saturn; nesses e sem WebGPU o raster é CPU wasm e o overlay declara o motivo. Raster GPU apresentando fora do WebGPU (WebGL/Canvas2D) tem readback medido e declarado; no netplay o raster GPU não liga (lockstep confere o framebuffer da CPU). F8 cicla o overlay: completo → resumido (só ms) → oculto.
 
 ## iPhone 7 Plus / Safari iOS 15
 

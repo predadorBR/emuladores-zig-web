@@ -37,11 +37,15 @@
   </select>
 
   <span class="sep" aria-hidden="true"></span>
+  <!-- F8/botão: overlay completo → resumido (só ms) → oculto
+       (sem ms/status; avisos críticos e jogadores do netplay ficam) -->
+  <button id="btn-overlay" type="button"
+    title="F8 — cicla o overlay: completo → resumido (só a linha de ms) → oculto (some ms e barra de status; avisos críticos e o overlay de jogadores do netplay permanecem)">F8 · Overlay completo</button>
   <!-- Dois eixos independentes: F9 = raster (CPU wasm ⇄ GPU WebGPU
-       compute, SNES/NES); Shift+F9/seletor = apresentação. Um nunca
+       compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos); Shift+F9/seletor = apresentação. Um nunca
        mexe no outro. -->
   <button id="btn-raster" type="button" aria-pressed="false"
-    title="F9 — alterna SÓ o raster: CPU wasm ⇄ GPU WebGPU (compute, SNES/NES). Não mexe na apresentação">F9 · raster CPU wasm</button>
+    title="F9 — alterna SÓ o raster: CPU wasm ⇄ GPU WebGPU (compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos). Não mexe na apresentação">F9 · raster CPU wasm</button>
   <button id="btn-presenter" type="button"
     title="Shift+F9 — cicla SÓ a apresentação: automática → Canvas2D → WebGL1 → WebGL2 → WebGPU (só os suportados). Não mexe no raster">Shift+F9 · apresentação automática</button>
   <label class="sys-label" for="sel-presenter">Apresentação</label>
@@ -66,7 +70,7 @@
        tipo de contexto): WebGPU → WebGL2 → WebGL1 → Canvas2D.
        Só o caminho ativo fica visível; a seleção automática testa e
        mede todos os suportados, e o Shift+F9 cicla entre eles. O
-       raster GPU (F9, SNES/NES) desenha no mesmo canvas WebGPU ou,
+       raster GPU (F9, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos) desenha no mesmo canvas WebGPU ou,
        apresentando fora dele, volta por readback declarado. -->
   <canvas id="canvas-webgpu" hidden aria-label="Apresentação WebGPU"></canvas>
   <canvas id="canvas-webgl2" hidden aria-label="Apresentação WebGL2"></canvas>
@@ -74,8 +78,15 @@
   <canvas id="canvas-canvas2d" hidden aria-label="Apresentação Canvas2D"></canvas>
 
   <div id="overlay" aria-live="off">iniciando…</div>
-  <!-- Overlay vertical do netplay: todos os jogadores + latência -->
+  <!-- Overlay vertical do netplay: todos os jogadores + latência.
+       F8 nunca esconde este overlay, em nenhum modo. -->
   <div id="netplay-overlay" hidden aria-live="off"></div>
+  <!-- Aviso crítico (erro/aviso/DESYNC): no completo/resumido ele
+       está na barra de status; no oculto aparece aqui, sobre o jogo -->
+  <div id="critical-notice" hidden role="alert"></div>
+  <!-- Confirmação rápida da troca do F8 (vale também em tela cheia,
+       onde a barra de botões some); some sozinha em ~1,2 s -->
+  <div id="overlay-toast" hidden aria-live="off"></div>
 
   <!-- Biblioteca (layout do GameLauncher Unity): coluna 1 consoles,
        coluna 2 jogos em grid. Já aparece por padrão ao abrir; clicar
@@ -296,7 +307,8 @@
 
   <h2>Teclas</h2>
   <table class="keys">
-    <tr><td>F9</td><td>Raster: CPU wasm ⇄ GPU WebGPU (compute; SNES/NES com WebGPU). Onde não existe, declara indisponível e não mexe em nada — nem na apresentação</td></tr>
+    <tr><td>F8</td><td>Overlay: completo → resumido (só a linha de ms) → oculto (some o ms e a barra de status) → completo. Avisos críticos e o overlay de jogadores do netplay permanecem em todos os modos. O botão <em>F8 · Overlay …</em> na barra faz o mesmo e a escolha fica salva no navegador</td></tr>
+    <tr><td>F9</td><td>Raster: CPU wasm ⇄ GPU WebGPU (compute; SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos, próximo PS1). Onde pendente, declara o motivo e não mexe em nada — nem na apresentação</td></tr>
     <tr><td>Shift+F9</td><td>Apresentação: automática → Canvas2D → WebGL1 → WebGL2 → WebGPU → automática (só os caminhos suportados neste aparelho; não mexe no raster)</td></tr>
     <tr><td>F10</td><td>Original (proporção) ⇄ esticado — sempre nearest, pixel perfeito</td></tr>
     <tr><td>F11</td><td>Tela cheia</td></tr>
@@ -320,9 +332,9 @@
   <p class="hint">
     São <strong>dois eixos independentes</strong>. O <strong>F9</strong> alterna
     só o <strong>raster</strong> — quem desenha cada pixel: CPU wasm ou
-    <strong>GPU WebGPU (compute)</strong> no SNES/NES com WebGPU (padrão onde
+    <strong>GPU WebGPU (compute)</strong> no SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 com WebGPU (padrão onde
     existe; o core para de rasterizar na CPU e a GPU reconstrói o quadro do
-    estado por scanline). Nos outros sistemas, ou sem WebGPU, o F9 declara
+    estado por scanline/snapshot do vblank). Nos outros sistemas, ou sem WebGPU, o F9 declara
     indisponível e não mexe em nada. No netplay o raster GPU não liga
     (lockstep confere o framebuffer da CPU) e o overlay declara isso.
   </p>
@@ -346,6 +358,17 @@
     Shift+F9. Sem isolamento cross-origin (COOP/COEP) a casca roda
     single-thread e o overlay declara isso — os dois eixos funcionam igual.
   </p>
+  <p class="hint">
+    O <strong>F8</strong> (ou o botão <em>F8 · Overlay …</em>) cicla o
+    overlay: <strong>completo</strong> (tudo acima + barra de status) →
+    <strong>resumido</strong> (uma linha só: fps e
+    <code>emu + render + apres = total</code>, barra de status continua) →
+    <strong>oculto</strong> (some o ms e a barra de status, jogo limpo) →
+    completo. A escolha fica salva no navegador. <strong>Avisos críticos</strong>
+    (erro, aviso, DESYNC, demonstração sem core) e o <strong>overlay de
+    jogadores do netplay</strong> não somem em nenhum modo: no oculto, o
+    aviso crítico aparece num banner sobre o jogo.
+  </p>
 </aside>
 
 <footer id="statusbar"><span id="status">pronto — arraste um jogo ou clique em Abrir jogo</span></footer>
@@ -354,13 +377,16 @@
      global BiosServer; o app.js é módulo e roda depois dele)
      presenter-selection.js: cadeia WebGPU/WebGL2/WebGL1/Canvas2D,
      escolha automática por capacidade+ms (global PresenterSelection)
-     gpu-raster.js: raster GPU WebGPU compute (SNES/NES) + eixos
-     F9/Shift+F9 (global GpuRaster), depois do presenter-selection -->
+     gpu-raster.js: raster GPU WebGPU compute (SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3) + eixos
+     F9/Shift+F9 (global GpuRaster), depois do presenter-selection
+     overlay-mode.js: ciclo F8 completo/resumido/oculto do overlay
+     (global OverlayMode), antes do app -->
 <script src="compat.js"></script>
 <script src="bios-server.js"></script>
 <script src="presenter-selection.js"></script>
 <script src="gpu-raster.js"></script>
 <script src="pacing.js"></script>
+<script src="overlay-mode.js"></script>
 <script src="netplay.js"></script>
 <script type="module" src="app.js"></script>
 </body>

@@ -3,9 +3,14 @@
  * Responsabilidades: UI (arrastar/clicar para abrir), entrada
  * (teclado/gamepad/toque), BIOS persistida (OPFS/IndexedDB), apresentação,
  * áudio (AudioWorklet, com fallback) e overlay de ms emu+render+apres=total.
+ *   F8       = overlay: completo -> resumido (só ms) -> oculto
+ *              (sem ms/status; aviso crítico e jogadores do
+ *              netplay permanecem) — overlay-mode.js, botão igual.
  *
  * Dois eixos independentes (gpu-raster.js):
- *   F9       = raster: CPU wasm ⇄ GPU WebGPU compute (SNES/NES; padrão
+ *   F9       = raster: CPU wasm ⇄ GPU WebGPU compute (SNES/NES/Mega
+ *              Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos,
+ *              demais na fila (PS1 próximo); padrão
  *              GPU onde existe). Ligado, o core não rasteriza na CPU:
  *              o estado por scanline vem do worker/SAB (ou direto, no
  *              single-thread) e o compute reconstrói cada pixel aqui.
@@ -89,6 +94,8 @@ const $ = (id) => document.getElementById(id);
 const els = {
   stage: $('stage'), overlay: $('overlay'), dropzone: $('dropzone'),
   dragVeil: $('drag-veil'), status: $('status'), coreStatus: $('core-status'),
+  statusbar: $('statusbar'), btnOverlay: $('btn-overlay'),
+  criticalNotice: $('critical-notice'), overlayToast: $('overlay-toast'),
   canvasWebgpu: $('canvas-webgpu'), canvasWebgl2: $('canvas-webgl2'),
   canvasWebgl1: $('canvas-webgl1'), canvasCanvas2d: $('canvas-canvas2d'),
   fileGame: $('file-game'), fileBios: $('file-bios'), selSystem: $('sel-system'),
@@ -122,7 +129,15 @@ const GR = window.GpuRaster || (() => {
     webgl1: 'WebGL1', webgl2: 'WebGL2', webgpu: 'WebGPU' };
   const reason = 'raster GPU indisponível: gpu-raster.js ausente no pacote';
   return {
-    KIND: { none: 0, snes: 1, nes: 2 },
+    KIND: { none: 0, snes: 1, nes: 2, megadrive: 3, galaga: 4,
+            neogeo: 5, capcom: 6, konami: 7, umk3: 8 },
+    RASTER_READY: ['SNES', 'NES', 'Mega Drive', 'Galaga',
+                   'Neo Geo', 'Capcom CPS1', 'Konami', 'UMK3'],
+    RASTER_QUEUE: [],
+    readyText: () => 'SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3',
+    queueText: () => '',
+    pendingReason: () => reason,
+    coreRefusedReason: () => reason,
     supportsKind: () => false,
     stateBytes: () => 0,
     readStateFromWasm: () => null,
@@ -164,13 +179,19 @@ const GR = window.GpuRaster || (() => {
 /* kind do raster GPU por sistema da casca (contrato gpu-raster.js) */
 function rasterKindForSystem(system) {
   return system === 'snes' ? GR.KIND.snes
-    : system === 'nes' ? GR.KIND.nes : GR.KIND.none;
+    : system === 'nes' ? GR.KIND.nes
+    : system === 'megadrive' ? GR.KIND.megadrive
+    : system === 'galaga' ? GR.KIND.galaga
+    : system === 'neogeo' ? GR.KIND.neogeo
+    : system === 'capcom' ? GR.KIND.capcom
+    : system === 'konami' ? GR.KIND.konami
+    : system === 'umk3' ? GR.KIND.umk3 : GR.KIND.none;
 }
 
 const state = {
   // Eixos independentes: axes.raster (F9) x axes.presenter
   // (Shift+F9; presentMode é o espelho dele p/ o resto da casca).
-  axes: GR.initialAxes({ kind: 0, webgpu: false }),
+  axes: GR.initialAxes({ kind: 0, system: null, webgpu: false }),
   rasterPreference: null, // null = padrão (GPU onde existe); 'cpu'|'gpu' após F9
   rasterNote: '',         // recusa/força declarada (core, netplay, device)
   presentMode: 'auto',    // 'auto' | id fixado no Shift+F9/seletor
@@ -207,7 +228,78 @@ const state = {
   wasmFile: null
 };
 
-function setStatus(text) { els.status.textContent = text; }
+/* Overlay F8 (overlay-mode.js, carregado antes): completo ->
+   resumido (só ms) -> oculto (sem ms/status). Aviso crítico e
+   jogadores do netplay permanecem em todos os modos. Se o
+   arquivo faltar no pacote, a casca não quebra: overlay completo
+   fixo declarado pelo botão, em vez de tela morta. */
+const OM = window.OverlayMode || {
+  normalize: () => 'completo',
+  nextMode: () => 'completo',
+  buttonLabel: () => 'F8 · Overlay completo (overlay-mode.js ausente)',
+  visibility: () => ({ overlayMs: true, summaryOnly: false,
+    statusbar: true, critical: true, netplayPlayers: true }),
+  load: () => 'completo',
+  save: () => false,
+  summaryText: () => '',
+  isCriticalStatus: () => false
+};
+let overlayMode = OM.load(); // preferência salva (localStorage)
+let criticalNoticeText = ''; // último aviso crítico (banner no oculto)
+let overlayToastTimer = 0;
+
+function refreshCriticalNotice() {
+  if (!els.criticalNotice) return;
+  /* No completo/resumido o crítico já está na barra de status;
+     no oculto a barra some, então ele aparece no banner. */
+  const show = overlayMode === 'oculto' && !!criticalNoticeText;
+  els.criticalNotice.hidden = !show;
+  els.criticalNotice.textContent = show ? criticalNoticeText : '';
+}
+
+function applyOverlayMode() {
+  const v = OM.visibility(overlayMode);
+  els.overlay.hidden = !v.overlayMs;
+  if (els.statusbar) els.statusbar.hidden = !v.statusbar;
+  if (els.btnOverlay) {
+    els.btnOverlay.textContent = OM.buttonLabel(overlayMode);
+    els.btnOverlay.dataset.mode = overlayMode;
+  }
+  refreshCriticalNotice();
+  overlayAt = 0; // redesenha já no próximo quadro (sem esperar 250 ms)
+  /* netplayOverlay NÃO é tocado aqui: jogadores/latência ficam
+     visíveis em completo, resumido e oculto. */
+}
+
+function cycleOverlayMode() {
+  overlayMode = OM.nextMode(overlayMode);
+  OM.save(overlayMode); // persiste p/ próxima visita
+  applyOverlayMode();
+  /* Confirmação rápida sobre o jogo (em tela cheia a barra de
+     botões some); é só o eco da tecla e some sozinha — não é
+     status nem apaga aviso crítico. */
+  if (els.overlayToast) {
+    els.overlayToast.textContent =
+      'Overlay: ' + overlayMode + ' [F8]';
+    els.overlayToast.hidden = false;
+    clearTimeout(overlayToastTimer);
+    overlayToastTimer = setTimeout(() => {
+      els.overlayToast.hidden = true;
+    }, 1200);
+  }
+}
+
+/* critical=true força aviso crítico; sem o 2º argumento, a
+   classificação é pelo texto (overlay-mode.js). Status novo de
+   rotina substitui o crítico anterior (ex.: 'rodando:' depois de
+   um erro de abertura limpa o banner). */
+function setStatus(text, critical) {
+  els.status.textContent = text;
+  const isCritical = critical === true ||
+    (critical !== false && OM.isCriticalStatus(text));
+  criticalNoticeText = isCritical ? String(text) : '';
+  refreshCriticalNotice();
+}
 
 /* Seleção de apresentação (presenter-selection.js, carregado antes
    deste módulo). Se o arquivo faltar no pacote, a casca não quebra:
@@ -975,6 +1067,35 @@ function webgpuRasterAvailable() {
   return !!(gpuRaster && !gpuRaster.lost &&
     presenters.webgpu && presenters.webgpu.ok);
 }
+/* Motivo real de não haver raster GPU por falta de WebGPU —
+ * distinto de sistema pendente e de recusa do core. Apresentação
+ * automática em WebGL2 NÃO entra aqui: com device WebGPU de pé o
+ * raster GPU liga e apresenta em WebGL2 com readback declarado;
+ * só a ausência do device/contexto bloqueia. */
+function webgpuRasterReason() {
+  if (webgpuRasterAvailable()) return '';
+  if (gpuRasterError)
+    return 'WebGPU presente, mas o raster GPU falhou ao criar (' +
+      gpuRasterError + ')';
+  if (!navigator.gpu)
+    return 'sem WebGPU neste navegador/contexto ' +
+      '(navigator.gpu ausente — exige navegador com WebGPU em ' +
+      'contexto seguro/HTTPS)';
+  if (presenters.webgpu && !presenters.webgpu.ok)
+    return 'WebGPU indisponível neste aparelho (' +
+      (presenters.webgpu.reason || 'sem adaptador/device') + ')';
+  if (gpuRaster && gpuRaster.lost)
+    return 'dispositivo WebGPU perdido';
+  return 'sem device WebGPU p/ o raster (apresentação segue)';
+}
+function rasterAvailabilityFor(system) {
+  return GR.rasterAvailability({
+    kind: rasterKindForSystem(system),
+    system: system || null, // null = nenhum jogo escolhido ainda
+    webgpu: webgpuRasterAvailable(),
+    webgpuReason: webgpuRasterReason()
+  });
+}
 function netplayActive() {
   return !!(netplayUi.session &&
     ['connecting', 'waiting', 'transferring', 'handshake', 'playing']
@@ -984,23 +1105,22 @@ function netplayActive() {
    PRESERVANDO o eixo de apresentação. Sem preferência do usuário
    (nunca apertou F9), vale o padrão: GPU onde existe. Com
    preferência, ela vale onde existe; onde não existe, CPU
-   declarado sem apagar a preferência p/ o próximo SNES/NES. */
+   declarado sem apagar a preferência p/ o próximo jogo pronto.
+   Sem jogo (system null): raster depende do sistema/jogo. */
 function refreshAxesForSystem(system) {
-  const kind = rasterKindForSystem(system);
-  const av = GR.rasterAvailability(
-    { kind, webgpu: webgpuRasterAvailable() });
+  const av = rasterAvailabilityFor(system);
   let raster;
   if (state.rasterPreference) {
     raster = av.available ? state.rasterPreference : 'cpu';
   } else {
-    raster = GR.initialAxes(
-      { kind, webgpu: webgpuRasterAvailable() }).raster;
+    raster = av.available ? 'gpu' : 'cpu'; // padrão: GPU onde existe
   }
   state.axes = {
     raster,
     presenter: state.axes.presenter, // outro eixo intacto
     rasterAvailable: av.available,
-    rasterReason: av.reason
+    rasterReason: av.reason,
+    rasterCode: av.code
   };
   state.rasterNote = '';
   state.readbackMs = null;
@@ -1029,17 +1149,24 @@ function sendRasterToCore() {
 }
 /* Fallback do raster: volta p/ CPU declarado SEM tocar no eixo
    de apresentação (nem modo, nem caminho ativo). A preferência
-   do usuário fica: próximo jogo SNES/NES tenta de novo. */
+   do usuário fica: próximo jogo pronto tenta de novo. */
 function forceRasterCpu(reason) {
   state.axes = Object.assign({}, state.axes, {
     raster: 'cpu', rasterAvailable: false,
-    rasterReason: reason || state.axes.rasterReason
+    rasterReason: reason || state.axes.rasterReason,
+    rasterCode: 'core-refused'
   });
   state.rasterNote = reason || '';
   state.readbackMs = null;
   applyPresentation();
 }
 function handleRasterRefused(reason) {
+  /* Worker antigo declara 'só SNES/NES': normaliza p/ o motivo
+   * real (pendente na fila / wasm antigo), sem confundir com
+   * falta de WebGPU. */
+  if (reason && /só SNES\/NES/.test(reason))
+    reason = GR.coreRefusedReason(
+      { kind: rasterKindForSystem(state.system), system: state.system });
   forceRasterCpu(reason ||
     'raster GPU recusado pelo core — segue CPU wasm');
   setStatus(state.rasterNote +
@@ -1177,7 +1304,9 @@ function applyPresentation() {
     els.btnRaster.setAttribute('aria-pressed',
       state.axes.raster === 'gpu' ? 'true' : 'false');
     els.btnRaster.title = 'F9 — alterna SÓ o raster: CPU wasm ⇄ ' +
-      'GPU WebGPU (compute, SNES/NES). Não mexe na apresentação' +
+      'GPU WebGPU (compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos; ' +
+      'demais ' +
+      'na fila). Não mexe na apresentação' +
       (state.axes.rasterAvailable ? ''
         : ' — agora: ' + (state.rasterNote || state.axes.rasterReason));
   }
@@ -1285,6 +1414,25 @@ function presentGpuFrame(frame) {
     return null;
   }
   const gpuState = frame.gpuState;
+  /* Estáticos por geração (Neo Geo/Capcom/Konami): quadro cuja ROM
+     gráfica
+     ainda não chegou à GPU é pulado declarado (último quadro
+     fica na tela; emulação/pacing seguem) — nunca desenha com
+     ROM de outro jogo/banco. Se persistir (device recriado),
+     pede reenvio ao worker. */
+  const staticGen = GR.staticGenOf ? GR.staticGenOf(gpuState) : 0;
+  if (staticGen && gpuRaster.staticGenFor(gpuState.kind) !== staticGen) {
+    state.staticPendingFrames = (state.staticPendingFrames || 0) + 1;
+    if (state.staticPendingFrames === 1)
+      setStatus('raster GPU: recebendo a ROM gráfica (' +
+        (GR.KIND_NAME[gpuState.kind] || gpuState.kind) +
+        ', 1x por jogo/banco)…');
+    if (state.staticPendingFrames === 180 &&
+        state.threadMode === 'worker' && workerHost.worker)
+      workerHost.worker.postMessage({ type: 'gpu-raster-static' });
+    return null;
+  }
+  state.staticPendingFrames = 0;
   if (!GR.needsReadback(state.axes, state.activePresenterId)) {
     try {
       const dst = presentationDstSize();
@@ -1315,6 +1463,7 @@ function presentGpuFrame(frame) {
   const tCopy = performance.now();
   const stateCopy = {
     kind: gpuState.kind, width: gpuState.width, height: gpuState.height,
+    staticGen: gpuState.staticGen || 0,
     buffers: gpuState.buffers.map((b) => b.slice())
   };
   const copyMs = performance.now() - tCopy;
@@ -1369,6 +1518,7 @@ function repaintLastFrame() {
 /* ================================================================== */
 const audio = {
   ctx: null, node: null, nextBufferTime: 0, ringReadPos: 0, underruns: 0,
+  coreRateSent: 0, queueMs: 0, coreRate: 0, ctxRate: 0, dropped: 0,
   /* iOS só libera áudio dentro do gesto: criar/retomar o contexto no
      toque/clique que escolhe o jogo, não depois do download. */
   unlock() {
@@ -1409,8 +1559,16 @@ const audio = {
           : { coreRate: 48000 }
       });
       this.node.port.onmessage = (ev) => {
-        if (ev.data && ev.data.type === 'stats') this.underruns = ev.data.underruns;
+        if (ev.data && ev.data.type === 'stats') {
+          // underruns = amostras de saída em silêncio/s (não eventos)
+          this.underruns = ev.data.underruns;
+          this.dropped = ev.data.dropped || 0;
+          this.queueMs = ev.data.queueMs || 0;
+          this.coreRate = ev.data.coreRate || 0;
+          this.ctxRate = ev.data.sampleRate || 0;
+        }
       };
+      this.coreRateSent = 0; // worklet novo: taxa vai no 1º pushChunk
       this.node.connect(this.ctx.destination);
       state.audioMode = sab ? 'worklet-sab' : 'worklet-chunks';
     } catch (e) {
@@ -1429,6 +1587,17 @@ const audio = {
   pushChunk(samples, coreRate) {
     if (!this.ctx || samples.length === 0) return;
     if (this.node && state.audioMode === 'worklet-chunks') {
+      /* A taxa do core TEM que chegar ao worklet antes do chunk:
+         sem ela ele assume 48000 Hz e consome 48000 quadros/s de
+         um core de 32040 Hz (SNES) = underrun ~16053 amostras/s
+         com o jogo a 60 fps. Troca de taxa (outro sistema/jogo):
+         reseta a fila velha e pré-bufferiza na taxa nova. */
+      const rate = coreRate > 0 ? coreRate : 48000;
+      if (rate !== this.coreRateSent) {
+        if (this.coreRateSent) this.node.port.postMessage({ type: 'reset' });
+        this.node.port.postMessage({ type: 'rate', coreRate: rate });
+        this.coreRateSent = rate;
+      }
       const copy = new Float32Array(samples);
       this.node.port.postMessage({ type: 'chunk', samples: copy }, [copy.buffer]);
       return;
@@ -1578,7 +1747,9 @@ const netplayUi = {
     const wasActive = activeStates.includes(this.state);
     this.state = stateName;
     els.netplayStatus.textContent = text;
-    setStatus(text);
+    /* Erro de netplay é aviso crítico: fica visível mesmo com o
+       overlay oculto no F8 (banner), não só na barra de status. */
+    setStatus(text, stateName === 'error');
     const active = activeStates.includes(stateName);
     /* Netplay não liga raster GPU (hash de fb da CPU): desde o
        conectar desliga no core single-thread (no worker, o
@@ -1630,6 +1801,14 @@ const netplayUi = {
       (stats.buffered ? ' · ajustando delay…' : '') +
       (stats.transfer ? ' · ' + stats.transfer.text : '') +
       (stats.desyncFrame >= 0 ? ' · DESYNC no quadro ' + stats.desyncFrame : '');
+    /* DESYNC é crítico e o painel pode estar fechado/overlay
+       oculto: anuncia 1x por quadro de desync no banner/status. */
+    if (stats.desyncFrame >= 0 &&
+        this._desyncAnnounced !== stats.desyncFrame) {
+      this._desyncAnnounced = stats.desyncFrame;
+      setStatus('DESYNC no quadro ' + stats.desyncFrame +
+        ' — estados divergiram (ROM/versão diferente?)', true);
+    }
     this.renderOverlay();
   },
   /* Overlay vertical: Jogador 1 - 6 MS (você) · boa / Jogador 2 … */
@@ -1953,7 +2132,8 @@ function makeWasmCoreHere(instance, system, host) {
       return { applied: rasterApplied,
         kind: rasterApplied ? kind : 0,
         reason: rasterApplied || !on ? ''
-          : 'raster GPU indisponível neste sistema (só SNES/NES)' };
+          : GR.coreRefusedReason(
+              { kind: rasterKindForSystem(system), system }) };
     },
     netplay: window.Netplay ? window.Netplay.makeWasmNetplayCore(ex) : null,
     /* Refresh do sistema (NTSC/PAL/placa) p/ o pacing; sem o
@@ -1978,6 +2158,15 @@ function makeWasmCoreHere(instance, system, host) {
       if (rasterApplied && !netplayActive()) {
         const tCopy = performance.now();
         gpuState = GR.readStateFromWasm(ex);
+        /* Estáticos por geração (Neo Geo/Capcom/Konami) no single-thread:
+           leitura direta 1x quando a geração muda. */
+        if (gpuState && gpuState.staticGen && gpuRaster &&
+            gpuRaster.staticGenFor(gpuState.kind) !==
+              gpuState.staticGen && GR.readStaticFromWasm) {
+          const stat = GR.readStaticFromWasm(ex);
+          if (stat) gpuRaster.setStatic(stat.kind, stat.gen,
+            stat.buffers);
+        }
         copyUs = Math.round((performance.now() - tCopy) * 1000);
         if (gpuState) {
           w = gpuState.width;
@@ -2109,6 +2298,24 @@ const workerHost = {
         workerHost._settleOpenWaiters(null);
       } else if (msg.type === 'gpu-raster-status') {
         handleRasterStatus(msg.wanted, msg.applied, msg.reason);
+      } else if (msg.type === 'gpu-raster-static') {
+        /* ROM gráfica estática (Neo Geo/Capcom/Konami) p/ ficar residente na
+           GPU; quadros da geração nova já apresentavam pulados
+           declarados até ela chegar. */
+        if (gpuRaster && !gpuRaster.lost) {
+          try {
+            const bytes = gpuRaster.setStatic(msg.kind, msg.gen,
+              msg.buffers.map((b) => new Uint8Array(b)));
+            if (bytes) setStatus('raster GPU: ROM gráfica ' +
+              'residente na GPU (' +
+              (bytes / 1048576).toFixed(1).replace('.', ',') +
+              ' MiB, 1x por jogo/banco)');
+          } catch (e) {
+            forceRasterCpu('raster GPU: ROM gráfica não subiu (' +
+              (e && e.message ? e.message : e) + ') — segue CPU wasm');
+            sendRasterToCore();
+          }
+        }
       } else if (msg.type === 'demo') {
         state.coreKind = 'demo';
         setStatus(msg.text);
@@ -2183,7 +2390,7 @@ const workerHost = {
       state.lastFrameSeq = Atomics.load(this.header, 0);
       const gpuState = rasterKind
         ? GR.unpackState(this.staging.subarray(0, stateBytes),
-            rasterKind, h)
+            rasterKind, h, w) // w: Mega Drive 256/320
         : null;
       return { fb: this.staging, w, h, gpuState, rasterKind,
                emuUs: Atomics.load(this.header, 3),
@@ -2696,6 +2903,18 @@ let overlayAt = 0;
 function updateOverlay(now) {
   if (now - overlayAt < 250) return;
   overlayAt = now;
+  /* F8: oculto nem monta o texto; resumido é só a linha de ms.
+     Crítico (banner/status) e jogadores do netplay são outros
+     elementos e não passam por aqui. */
+  if (overlayMode === 'oculto') return;
+  if (overlayMode === 'resumido') {
+    els.overlay.textContent = OM.summaryText({
+      gameFps: state.gameFps, emuMs: state.emuMs,
+      renderMs: state.renderMs, apresMs: state.apresMs,
+      paused: state.paused
+    });
+    return;
+  }
   const p = activePresenter();
   const bench = p && p.ok && p.benchMs !== null && p.benchMs !== undefined
     ? ' · bancada apres ' + PS.formatMs(p.benchMs) + ' ms' : '';
@@ -2719,7 +2938,9 @@ function updateOverlay(now) {
     }) +
     (state.apresKind ? ' (apres: ' + state.apresKind + ')' : '') +
     bench + '\n' +
-    (state.rasterNote ? state.rasterNote + '\n' : '') +
+    (state.rasterNote ? state.rasterNote + '\n'
+      : state.axes.raster === 'cpu' && state.axes.rasterReason
+        ? state.axes.rasterReason + '\n' : '') +
     (state.readbackSkipped
       ? 'readback ocupado: ' + state.readbackSkipped +
         ' apresentação(ões) pulada(s), emulação no ritmo\n' : '') +
@@ -2742,7 +2963,7 @@ function updateOverlay(now) {
     thread + ' · ' + WASM_DETECT.label +
     (state.wasmFile ? ' (' + state.wasmFile + ')' : '') +
     ' · áudio ' + state.audioMode +
-    (audio.underruns ? ' (underrun ' + audio.underruns + '/s)' : '');
+    (audio.underruns ? ' (underrun ' + audio.underruns + ' amostras/s)' : '');
 }
 
 /* rAF só agenda e apresenta — quem libera quadro emulado é o
@@ -2851,7 +3072,7 @@ function mainLoop(now) {
 }
 
 /* ================================================================== */
-/* UI: F9/Shift+F9/F10/F11, arrastar, clicar, BIOS, toque            */
+/* UI: F8/F9/Shift+F9/F10/F11, arrastar, clicar, BIOS, toque        */
 /* ================================================================== */
 /* F9: alterna SÓ o raster (CPU wasm ⇄ GPU WebGPU compute).
    Indisponível (outro sistema, sem WebGPU, netplay): declara e
@@ -2868,7 +3089,9 @@ function toggleRasterAxis() {
   }
   const r = GR.toggleRaster(state.axes, {
     kind: rasterKindForSystem(state.system),
-    webgpu: webgpuRasterAvailable()
+    system: state.system || null,
+    webgpu: webgpuRasterAvailable(),
+    webgpuReason: webgpuRasterReason()
   });
   if (!r.changed) {
     setStatus(r.notice + ' · apresentação intacta: ' +
@@ -2966,6 +3189,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function wireUi() {
+  applyOverlayMode(); // preferência salva do F8 já vale ao abrir
   const openPicker = () => els.fileGame.click();
   $('btn-open').addEventListener('click', openPicker);
   $('btn-library').addEventListener('click', () => {
@@ -3001,6 +3225,9 @@ function wireUi() {
     if (file) openGameFile(file);
   });
 
+  if (els.btnOverlay) {
+    els.btnOverlay.addEventListener('click', cycleOverlayMode);
+  }
   els.btnRaster.addEventListener('click', toggleRasterAxis);
   els.btnPresenter.addEventListener('click', cyclePresenterAxis);
   els.selPresenter.addEventListener('change', () =>
@@ -3066,8 +3293,14 @@ function wireUi() {
   $('btn-panel-close').addEventListener('click', () => { els.panel.hidden = true; });
 
   window.addEventListener('keydown', (e) => {
-    /* F9 = raster, Shift+F9 = apresentação (eixos separados).
+    /* F8 = overlay completo/resumido/oculto (botão faz o mesmo).
+       F9 = raster, Shift+F9 = apresentação (eixos separados).
        Shift sozinho continua Select do jogo (KEY_BITS abaixo). */
+    if (e.code === 'F8') {
+      e.preventDefault();
+      if (!e.repeat) cycleOverlayMode();
+      return;
+    }
     if (e.code === 'F9') {
       e.preventDefault();
       if (!e.repeat) {
@@ -3174,10 +3407,12 @@ async function init() {
     ' · automático: ' + (choice ? choice.label : 'nenhum caminho') +
     ' · thread: ' +
     (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)') +
-    ' · raster: ' + (gpuRaster
-      ? 'GPU WebGPU (compute) no SNES/NES, CPU wasm nos demais [F9]'
-      : 'CPU wasm (raster GPU indisponível' +
-        (gpuRasterError ? ': ' + gpuRasterError : ': sem WebGPU') + ') [F9]') +
+    ' · raster: depende do sistema/jogo — ' + (gpuRaster
+      ? 'GPU WebGPU (compute) no ' + GR.readyText() +
+        ', pendente nos demais (próximo: ' +
+        (GR.RASTER_QUEUE[0] ? GR.RASTER_QUEUE[0].label : '—') +
+        ') [F9]'
+      : 'CPU wasm (' + webgpuRasterReason() + ') [F9]') +
     ' · ' + WASM_DETECT.label +
     (OLD_IOS ? ' · iOS antigo: teto de jogo ' + (MAX_GAME_BYTES / 1048576) + ' MB' : '');
   setStatus('apresentação automática: ' + (choice ? choice.label : 'nenhum caminho') +

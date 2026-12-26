@@ -4,9 +4,11 @@
  * quadro num SharedArrayBuffer (framebuffer + ring de áudio + cabeçalho),
  * no mesmo espírito dos rings SPSC do desktop. A thread principal (app.js)
  * apresenta e coleta entrada. Dois eixos independentes: F9 = raster
- * (CPU wasm aqui, ou GPU WebGPU compute na thread principal p/ SNES/NES —
- * ligado, o core não rasteriza e este worker publica o ESTADO por
- * scanline no lugar do fb); Shift+F9 = apresentação (upload + escala
+ * (CPU wasm aqui, ou GPU WebGPU compute na thread principal p/
+ * SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 — ligado, o
+ * core não rasteriza e
+ * este worker publica o ESTADO por scanline/snapshot no lugar
+ * do fb); Shift+F9 = apresentação (upload + escala
  * nearest, cadeia WebGPU -> WebGL2 -> WebGL1 -> Canvas2D, seleção
  * automática por capacidade+ms). Um eixo nunca mexe no outro.
  *
@@ -22,9 +24,11 @@
  *              [10] dívida de catch-up descartada (quadros, total)
  *              [11] quadros emulados (total; fps do jogo no overlay)
  *              [12] rasterKind do quadro: 0 = fb CPU na região do fb,
- *                   1 = estado SNES, 2 = estado NES (raster GPU;
- *                   estado empacotado na região do fb, ver
- *                   gpu-raster.js packState/unpackState)
+ *                   1 = SNES, 2 = NES, 3 = Mega Drive, 4 = Galaga,
+ *                   5 = Neo Geo, 6 = Capcom CPS1, 7 = Konami,
+ *                   8 = UMK3 (raster GPU;
+ *                   estado empacotado na região do
+ *                   fb, ver gpu-raster.js packState/unpackState)
  *              [13] bytes do estado GPU (kind>0; senão 0)
  *              [14] raster GPU aplicado no core (0/1)
  *   256      Int32Array entrada[64]: [0] botões P1, [1] eixo X x1000, [2] eixo Y x1000,
@@ -42,7 +46,8 @@
  * Imports que a casca oferece: env.emu_log(ptr,len), env.emu_now_ms()->f64.
  *
  * Raster GPU (mensagem {type:'gpu-raster', on} do app, eixo F9):
- * emu_gpu_raster_set_enabled(1) aplicado (retorno 1, SNES/NES) faz
+ * emu_gpu_raster_set_enabled(1) aplicado (retorno 1 nos sistemas
+ * prontos) faz
  * emu_run_frame pular o raster CPU (renderUs=0) e o estado vale a
  * partir do PRÓXIMO quadro emulado — o quadro já publicado continua
  * fb CPU e a main o apresenta uma vez. Recusado (0: outro sistema,
@@ -135,10 +140,15 @@ var npPlaying = false;
 var npStatsTick = 0;
 /* Eixo F9 (raster): pedido do usuário x aplicado no core. Pedido
    sobrevive a troca de jogo e ao netplay (que força CPU enquanto
-   joga); aplicado é o que o core confirmou (SNES/NES). */
+   joga); aplicado é o que o core confirmou. */
 var rasterWanted = false;
 var rasterApplied = false;
 var rasterKind = 0; // kind do último quadro publicado (header [12])
+/* Geração estática já enviada à main (Neo Geo c_pix/fix/l0;
+ * Capcom ROM gráfica,
+ * dezenas de MiB residentes na GPU — fora do SAB, 1x por
+ * geração via postMessage transferível). */
+var rasterStaticSentGen = 0;
 
 function postRasterStatus(reason) {
   post('gpu-raster-status', {
@@ -270,7 +280,9 @@ function makeWasmCore(instance, systemName) {
     setInput: function (player, buttons, ax, ay) {
       if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
     },
-    /* Eixo F9: pede raster GPU ao core. Aplicado só SNES/NES com
+    /* Eixo F9: pede raster GPU ao core. Aplicado só nos sistemas
+       prontos (SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3)
+       com
        exports emu_gpu_raster_*; recusado = CPU declarado, sem
        tocar na apresentação. O estado vale do próximo quadro. */
     setGpuRaster: function (on) {
@@ -284,7 +296,8 @@ function makeWasmCore(instance, systemName) {
         ? ex.emu_gpu_raster_kind() | 0 : 0;
       return { applied: applied, kind: applied ? kind : 0,
         reason: applied || !on ? ''
-          : 'raster GPU indisponível neste sistema (só SNES/NES)' };
+          : 'raster GPU pendente neste sistema (próximo: PS1; ' +
+            'SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos)' };
     },
     netplay: (typeof Netplay !== 'undefined') ? Netplay.makeWasmNetplayCore(ex) : null,
     /* Roda 1 quadro e copia framebuffer+áudio para o SAB.
@@ -302,10 +315,14 @@ function makeWasmCore(instance, systemName) {
       var h = Math.min(ex.emu_framebuffer_height() | 0, MAX_H);
       var gpuKind = 0, gpuStateBytes = 0;
 
-      /* Raster GPU aplicado (F9, SNES/NES, fora do netplay): o
-         core não rasterizou na CPU; publica o estado por
-         scanline empacotado na região do fb do SAB (estado máx.
-         ~93 KiB << fb) p/ a main reconstruir no compute WebGPU.
+      /* Raster GPU aplicado (F9, fora do netplay): o core não
+         rasterizou na CPU; publica o estado empacotado na
+         região do fb do SAB (estado máx. ~313 KiB do Mega
+         Drive << fb; Galaga 54100 B; Neo Geo 86048 B; Capcom
+         276736 B; Konami 52528 B + estáticos por geração fora
+         do SAB; UMK3 289440 B) p/ a main
+         reconstruir no
+         compute WebGPU.
          renderUs vai 0 — quem mede render é a main. Se o estado
          não vier, desliga o pedido aplicado e cai p/ CPU
          declarado a partir do próximo quadro (este sai com o fb
@@ -313,6 +330,23 @@ function makeWasmCore(instance, systemName) {
       if (rasterApplied && !npPlaying &&
           typeof GpuRaster !== 'undefined') {
         var st = GpuRaster.readStateFromWasm(ex);
+        /* Estáticos por geração (Neo Geo/Capcom/Konami): manda ANTES de
+           publicar o quadro; a main pula declarado o quadro
+           cuja geração ainda não chegou (nunca ROM velha). */
+        if (st && st.staticGen &&
+            st.staticGen !== rasterStaticSentGen &&
+            GpuRaster.readStaticFromWasm) {
+          var stat = GpuRaster.readStaticFromWasm(ex);
+          if (stat && stat.gen === st.staticGen) {
+            var bufs = stat.buffers.map(function (b) {
+              return b.buffer.slice(b.byteOffset,
+                b.byteOffset + b.byteLength);
+            });
+            self.postMessage({ type: 'gpu-raster-static',
+              kind: stat.kind, gen: stat.gen, buffers: bufs }, bufs);
+            rasterStaticSentGen = stat.gen;
+          }
+        }
         var need = st ? GpuRaster.stateBytes(st.kind, st.height) : 0;
         if (st && need > 0 && need <= fbView.length) {
           gpuStateBytes = GpuRaster.packState(fbView, st);
@@ -580,6 +614,7 @@ self.onmessage = async function (ev) {
       if (core) { try { core.close(); } catch (e) { /* troca de jogo */ } core = null; }
       rasterApplied = false;
       rasterKind = 0;
+      rasterStaticSentGen = 0; // jogo novo: estáticos de novo
       system = msg.system || 'snes';
       audioWrite = 0;
       emulatedTotal = 0;
@@ -626,6 +661,10 @@ self.onmessage = async function (ev) {
             ? 'netplay: raster CPU (hash de fb), GPU não ligado'
             : 'raster GPU indisponível neste sistema/core — segue CPU wasm')
         : '');
+    } else if (msg.type === 'gpu-raster-static') {
+      /* Main perdeu os estáticos (device recriado): reenvia na
+         próxima publicação. */
+      rasterStaticSentGen = 0;
     } else if (msg.type && msg.type.indexOf('np-') === 0) {
       npHandle(msg);
     } else if (msg.type === 'pause') {

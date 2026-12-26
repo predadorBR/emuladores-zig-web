@@ -57,7 +57,8 @@
        ps1       59,9401  (PAL 49,7612 — core reporta pelo GPU)
        n64       60,0     saturn 59,94     psp 59,9401
        neogeo    59,1856  capcom 59,63
-       konami    59,1856  (TMNT1 6MHz/(384*264); demais 15625/264)
+       konami    59,1856  (TMNT1 6MHz/(384*264); demais 15625/264
+       = 59,1667 — core reporta por placa, fallback é o TMNT1)
        galaga    60,6061  (6144000/(384*264))
        umk3      54,7068  (6250000/(289*506*0,78125))
        ps2       59,9401                                        */
