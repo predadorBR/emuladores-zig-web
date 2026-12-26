@@ -17,6 +17,8 @@
  *              [6] controle: bit0 rodando, bit1 pausado
  *              [7] estado do core: 0 nenhum, 1 demonstração, 2 wasm, 3 erro
  *              [8] taxa de áudio do core (Hz)  [9] fps alvo x100
+ *              [10] dívida de catch-up descartada (quadros, total)
+ *              [11] quadros emulados (total; fps do jogo no overlay)
  *   256      Int32Array entrada[64]: [0] botões P1, [1] eixo X x1000, [2] eixo Y x1000,
  *              [3] botões P2, [4] eixo X P2 x1000, [5] eixo Y P2 x1000
  *   4096     framebuffer RGBA8888, no máximo MAX_W x MAX_H
@@ -35,6 +37,7 @@
  * (declarado no overlay) — serve para provar F9/F10/F11/entrada/ms sem core.
  */
 'use strict';
+try { importScripts('pacing.js'); } catch (e) { /* fallback mínimo abaixo */ }
 try { importScripts('compat.js'); } catch (e) { /* sem compat: só .wasm cru */ }
 try { importScripts('netplay.js'); } catch (e) { /* sem netplay.js: netplay declarado indisponível */ }
 
@@ -52,7 +55,58 @@ var sab = null, header = null, input = null, fbView = null, audioView = null;
 var core = null;          // adaptador wasm ou demonstração
 var system = 'snes';
 var running = false, paused = false;
-var timer = 0, nextDeadline = 0;
+var timer = 0;
+/* Pacing pelo refresh do sistema (pacing.js): deadline por quadro,
+   catch-up máx. 3 com dívida excedente descartada e contada no
+   cabeçalho [10]. O display (120/144 Hz) não entra aqui — quem
+   apresenta é a thread principal, no rAF dela. Fallback mínimo se
+   pacing.js faltar no pacote: mesma matemática, sem tabela. */
+var PacingLib = (typeof Pacing !== 'undefined') ? Pacing : (function () {
+  function valid(hz) { return typeof hz === 'number' && isFinite(hz) && hz >= 10 && hz <= 240; }
+  return {
+    rateFor: function (system, coreHz) {
+      return valid(coreHz) ? coreHz
+        : (system === 'snes' || system === 'nes') ? 60.0988 : 60;
+    },
+    createPacer: function (opts) {
+      var rate = valid(opts && opts.rateHz) ? opts.rateHz : 60;
+      var deadline = null, frames = 0, dropped = 0;
+      function period() { return 1000 / rate; }
+      return {
+        rateHz: function () { return rate; },
+        totalFrames: function () { return frames; },
+        totalDropped: function () { return dropped; },
+        setRate: function (hz) { if (valid(hz)) rate = hz; return rate; },
+        reset: function (clear) {
+          deadline = null;
+          if (clear) { frames = 0; dropped = 0; }
+        },
+        nextInMs: function (now) {
+          return deadline === null ? 0 : Math.max(0, deadline - now);
+        },
+        advance: function (now) {
+          var p = period();
+          if (deadline === null) {
+            deadline = now + p; frames++;
+            return { frames: 1, droppedNow: 0, nextInMs: p };
+          }
+          if (now < deadline) {
+            return { frames: 0, droppedNow: 0, nextInMs: deadline - now };
+          }
+          var due = Math.floor((now - deadline) / p) + 1;
+          if (due > 3) {
+            dropped += due - 3; frames += 3; deadline = now + p;
+            return { frames: 3, droppedNow: due - 3, nextInMs: p };
+          }
+          deadline += due * p; frames += due;
+          return { frames: due, droppedNow: 0, nextInMs: Math.max(0, deadline - now) };
+        }
+      };
+    }
+  };
+})();
+var pacer = PacingLib.createPacer({ rateHz: 60.0988 });
+var emulatedTotal = 0; // quadros emulados desde a abertura (header [11])
 var audioWrite = 0;       // quadros de áudio escritos desde o início (monotônico)
 /* Netplay P2P: a sessão (salas/sinalização/WebRTC) mora na thread
    principal (RTCPeerConnection não existe em worker); aqui fica só
@@ -83,13 +137,16 @@ function npHandle(msg) {
       npReply(msg.id, np ? { supported: np.supported(), gameHash: np.gameHashHex() }
                          : { supported: false, gameHash: '' });
     } else if (msg.type === 'np-hello') {
-      var hello = np.hello(msg.delay, !!msg.checkFramebuffer);
+      var hello = np.hello(msg.delay, !!msg.checkFramebuffer,
+        msg.playerCount || 2);
       npReply(msg.id, hello, [hello.buffer]);
     } else if (msg.type === 'np-negotiate') {
-      npReply(msg.id, np.negotiate(new Uint8Array(msg.bytes), msg.delay, !!msg.checkFramebuffer));
+      npReply(msg.id, np.negotiate(new Uint8Array(msg.bytes), msg.delay,
+        !!msg.checkFramebuffer, msg.playerCount || 2));
     } else if (msg.type === 'np-begin') {
       // Adaptativo do core desligado: controlador JS (main) manda.
-      var code = np.begin(msg.player, msg.delay, false, !!msg.checkFramebuffer);
+      var code = np.begin(msg.player, msg.delay, false,
+        !!msg.checkFramebuffer, msg.playerCount || 2);
       npPlaying = code === 0;
       npReply(msg.id, code);
     } else if (msg.type === 'np-end') {
@@ -293,19 +350,46 @@ function makeDemoCore() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Laço de quadros: setTimeout com deadline (mensagens entram entre    */
-/* quadros; Atomics.wait bloquearia o laço de eventos do worker).      */
+/* Laço de quadros: setTimeout até o próximo deadline do pacer        */
+/* (mensagens entram entre quadros; Atomics.wait bloquearia o laço    */
+/* de eventos do worker). A taxa é a do sistema emulado               */
+/* (emu_target_fps: NTSC/PAL/placa), nunca a do display — a thread    */
+/* principal apresenta no rAF dela, a 60/120/144 Hz, o quadro mais    */
+/* novo publicado aqui. Catch-up máx. 3 por chamada; dívida maior é   */
+/* descartada, contada no cabeçalho [10] e mostrada no overlay.       */
 /* ------------------------------------------------------------------ */
+function publishFrame(r, fps) {
+  Atomics.store(header, 1, r.w);
+  Atomics.store(header, 2, r.h);
+  Atomics.store(header, 3, r.emuUs);
+  Atomics.store(header, 4, r.renderUs);
+  Atomics.store(header, 8, core.audioRate());
+  Atomics.store(header, 9, Math.round(fps * 100));
+  Atomics.store(header, 10, pacer.totalDropped() | 0);
+  Atomics.store(header, 11, emulatedTotal | 0);
+  Atomics.add(header, 0, 1); // publica o quadro por último
+  Atomics.notify(header, 0);
+}
+
 function step() {
   if (!running || !core) return;
-  var fps = core.targetFps() || 60;
-  var period = 1000 / fps;
+  if (paused) {
+    // Pausado não acumula dívida: retomar ressincroniza (pause msg).
+    timer = setTimeout(step, 50);
+    return;
+  }
   var now = performance.now();
-  if (nextDeadline < now - period * 4) nextDeadline = now; // não perseguir atraso velho
+  var fps = PacingLib.rateFor(system, core.targetFps());
+  pacer.setRate(fps, now); // NTSC<->PAL/placa no meio, sem salto
+  var adv = pacer.advance(now);
 
-  if (!paused) {
-    var r;
-    try {
+  try {
+    // Cada quadro vencido é emulado de verdade (áudio 1x por
+    // quadro, no ring); publicar sobrescreve o SAB e a main
+    // apresenta o mais novo — intermediário de catch-up não é
+    // frame skip do emulador, é quadro que nasceu atrasado p/ tela.
+    for (var i = 0; i < adv.frames; i++) {
+      var r;
       var npRan = null;
       if (npPlaying && core.netplay) {
         // Lockstep: amostra o P1 local, manda o pacote p/ a main
@@ -321,40 +405,31 @@ function step() {
         }
       }
       if (npRan !== null) {
-        if (npRan === 0) {
-          nextDeadline += period;
-          timer = setTimeout(step, Math.max(0, nextDeadline - performance.now()));
-          return;
-        }
+        if (npRan === 0) continue; // stall: deadline consumido, sem rajada
+        emulatedTotal += npRan;
         r = core.publish(performance.now(), performance.now());
       } else {
         core.setInput(0, Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000);
         core.setInput(1, Atomics.load(input, 3), Atomics.load(input, 4) / 1000, Atomics.load(input, 5) / 1000);
         r = core.runFrame();
+        emulatedTotal += 1;
       }
-    } catch (e) {
-      Atomics.store(header, 7, 3);
-      post('error', { text: 'erro no core: ' + (e && e.message ? e.message : e) });
-      running = false;
-      return;
+      publishFrame(r, fps);
     }
-    Atomics.store(header, 1, r.w);
-    Atomics.store(header, 2, r.h);
-    Atomics.store(header, 3, r.emuUs);
-    Atomics.store(header, 4, r.renderUs);
-    Atomics.store(header, 8, core.audioRate());
-    Atomics.store(header, 9, Math.round(fps * 100));
-    Atomics.add(header, 0, 1); // publica o quadro por último
-    Atomics.notify(header, 0);
+  } catch (e) {
+    Atomics.store(header, 7, 3);
+    post('error', { text: 'erro no core: ' + (e && e.message ? e.message : e) });
+    running = false;
+    return;
   }
-  nextDeadline += period;
-  timer = setTimeout(step, Math.max(0, nextDeadline - performance.now()));
+  // Dorme só até o próximo deadline (trabalho do quadro descontado).
+  timer = setTimeout(step, pacer.nextInMs(performance.now()));
 }
 
 function startLoop() {
   if (running) return;
   running = true;
-  nextDeadline = performance.now();
+  pacer.reset(false);
   Atomics.store(header, 6, 1 | (paused ? 2 : 0));
   step();
 }
@@ -380,7 +455,11 @@ self.onmessage = async function (ev) {
       if (core) { try { core.close(); } catch (e) { /* troca de jogo */ } core = null; }
       system = msg.system || 'snes';
       audioWrite = 0;
+      emulatedTotal = 0;
+      pacer.reset(true);
       Atomics.store(header, 5, 0);
+      Atomics.store(header, 10, 0);
+      Atomics.store(header, 11, 0);
       try {
         core = await loadWasmCore(system, msg.wasmUrls || []);
         Atomics.store(header, 7, 2);
@@ -397,7 +476,10 @@ self.onmessage = async function (ev) {
       npHandle(msg);
     } else if (msg.type === 'pause') {
       paused = !!msg.paused;
+      if (!paused) pacer.reset(false); // retomar sem cobrar a pausa
       if (header) Atomics.store(header, 6, (running ? 1 : 0) | (paused ? 2 : 0));
+    } else if (msg.type === 'reset-pacing') {
+      pacer.reset(false); // aba voltou a ficar visível
     } else if (msg.type === 'stop') {
       netplayDisconnect();
       stopLoop();

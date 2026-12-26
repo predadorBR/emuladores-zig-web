@@ -90,8 +90,11 @@
               o jogo</strong>: se ele tiver até <strong>50 MB</strong>, o host envia
               temporário P2P (só nesta sessão, nada fica salvo); acima de 50 MB
               você precisa abrir <strong>o mesmo arquivo local</strong> (a sessão
-              mostra o SHA-256 esperado). Inputs vão P2P (DataChannel);
-              o servidor só lista as salas e troca a sinalização.</p>
+              mostra o SHA-256 esperado). Cada sala tem o transporte do host:
+              <strong>WebRTC</strong> (web e app nativo) ou <strong>UDP puro</strong>
+              (só app nativo — na web o botão fica desabilitado, navegador não
+              tem UDP puro). Inputs vão P2P; o servidor só lista as salas e
+              troca a sinalização.</p>
             <div class="netplay-transfer" hidden>
               <progress max="100" value="0"></progress>
               <span class="nt-text"></span>
@@ -154,12 +157,20 @@
 
   <h2 id="netplay-title">Netplay P2P (SNES/NES)</h2>
   <p class="hint">
-    Dois jogadores, SNES ou NES. O host anuncia o jogo (metadados +
-    SHA-256): guest <strong>sem o jogo</strong> (ou com hash diferente) recebe
-    ele <strong>temporário P2P até 50 MB</strong>, em canal separado dos inputs,
-    só na memória da sessão (nada fica salvo); acima de 50 MB a
+    De 2 a 4 jogadores, SNES ou NES (sala nasce com o tamanho
+    escolhido abaixo e o jogo só começa com ela cheia; 3-4P de
+    verdade é no SNES, via multitap — o NES ainda não tem Four
+    Score no core, então lá os pads extras não leem). O host
+    anuncia o jogo (metadados + SHA-256): <strong>um guest por
+    vez</strong> sem o jogo (ou com hash diferente) recebe ele
+    <strong>temporário P2P até 50 MB</strong>, em canal separado dos inputs,
+    só na memória da sessão (nada fica salvo) — os demais guests
+    precisam do mesmo arquivo local; acima de 50 MB a
     transferência é bloqueada e o guest precisa abrir <strong>o mesmo
-    arquivo local</strong>, mesmo SHA-256. Os inputs vão <strong>direto entre
+    arquivo local</strong>, mesmo SHA-256. Transporte é <strong>por sala</strong>,
+    escolhido pelo host: na web é sempre <strong>WebRTC</strong> (seletor abaixo
+    travado); sala <strong>UDP puro</strong> é só do app nativo e a web não entra
+    nela. Os inputs vão <strong>direto entre
     os jogadores</strong> (WebRTC DataChannel P2P); o servidor websocket é só
     salas/sinalização — nenhuma ROM/BIOS passa por ele.
     Se o P2P não fechar (NAT sem TURN, navegador sem WebRTC), cai p/ relay
@@ -175,12 +186,26 @@
       <input id="netplay-url" type="text" spellcheck="false"
         placeholder="ws://127.0.0.1:3000/netplay" autocomplete="off">
     </label>
-    <label>Sala (mesmo código dos dois lados)
+    <label>Sala (mesmo código p/ todos)
       <span class="netplay-room-row">
         <input id="netplay-room" type="text" spellcheck="false" maxlength="32"
           placeholder="ex.: bomberman-1" autocomplete="off">
         <button id="btn-netplay-room" type="button" title="Gerar código de sala">🎲</button>
       </span>
+    </label>
+    <label>Jogadores na sala (ao criar)
+      <select id="netplay-players">
+        <option value="2" selected>2 jogadores</option>
+        <option value="3">3 jogadores</option>
+        <option value="4">4 jogadores</option>
+      </select>
+    </label>
+    <label>Transporte da sala (ao criar)
+      <select id="netplay-transport" disabled
+        title="Web: WebRTC — o navegador não tem UDP puro; sala UDP puro só é criada/entrar pelo app nativo">
+        <option value="webrtc" selected>Web: WebRTC (único no navegador)</option>
+        <option value="udp" disabled>UDP puro (só app nativo)</option>
+      </select>
     </label>
     <label>Delay de input
       <select id="netplay-delay-mode">
@@ -308,6 +333,7 @@
 <script src="compat.js"></script>
 <script src="bios-server.js"></script>
 <script src="presenter-selection.js"></script>
+<script src="pacing.js"></script>
 <script src="netplay.js"></script>
 <script type="module" src="app.js"></script>
 </body>

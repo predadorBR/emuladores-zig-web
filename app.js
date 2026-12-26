@@ -12,6 +12,11 @@
  * o raster continua na CPU, dentro do core wasm — nenhum caminho daqui
  * desenha o jogo na GPU.
  *
+ * Pacing: a velocidade é o refresh do sistema emulado
+ * (emu_target_fps do core; SNES NTSC 60,0988 Hz), nunca o do
+ * display — rAF só agenda/apresenta (TV 120/144 Hz não acelera o
+ * jogo nem dobra o áudio). Ver pacing.js.
+ *
  * Emulação: num Web Worker com SharedArrayBuffer quando a página está
  * crossOriginIsolated (COOP/COEP — ver serve.py); sem isso, fallback
  * single-thread NESTA thread, declarado no overlay. O layout do SAB é o
@@ -89,6 +94,8 @@ const els = {
   netplayDelayMode: $('netplay-delay-mode'), netplayDelay: $('netplay-delay'),
   netplayStatus: $('netplay-status'), netplayStats: $('netplay-stats'),
   netplayName: $('netplay-name'), netplayTurn: $('netplay-turn'),
+  netplayPlayers: $('netplay-players'),
+  netplayTransport: $('netplay-transport'),
   netplayOverlay: $('netplay-overlay'),
   roomsUrl: $('rooms-url'), roomsList: $('rooms-list'),
   roomsStatus: $('rooms-status'), netplayPane: $('netplay-pane'),
@@ -113,9 +120,14 @@ const state = {
   threadMode: 'single',   // 'worker' | 'single'
   audioMode: 'mudo',      // 'worklet-sab' | 'worklet-chunks' | 'buffer' | 'mudo'
   fbW: 0, fbH: 0, lastFrameFb: null, // p/ repintar no F9/F10 pausado
-  emuMs: 0, renderMs: 0, apresMs: 0, apresKind: '', fps: 0,
+  emuMs: 0, renderMs: 0, apresMs: 0, apresKind: '',
+  // Pacing: fps do JOGO (quadros emulados/s medidos), taxa-alvo do
+  // sistema (refresh_hz do core) e Hz do DISPLAY (rAF medido) são
+  // três números diferentes — numa TV 120 Hz o jogo segue ~60,1.
+  gameFps: 0, targetHz: 0, displayHz: 0, droppedFrames: 0,
   lastFrameSeq: -1,
-  lastPresentAt: 0,
+  lastRafAt: 0,
+  fpsWindowAt: 0, fpsWindowFrames: 0, emulatedTotal: 0,
   biosPickSystem: null,
   wasmFile: null
 };
@@ -145,6 +157,84 @@ const PS = window.PresenterSelection || {
     ? ms.toFixed(2).replace('.', ',') : '—'
 };
 function ema(prev, next, alpha) { return prev === 0 ? next : prev + (next - prev) * alpha; }
+
+/* Pacing (pacing.js, carregado antes): quem manda na velocidade é
+   o refresh do sistema emulado (emu_target_fps do core, NTSC/PAL),
+   não o rAF — TV 120/144 Hz não acelera o jogo nem dobra o áudio.
+   Se pacing.js faltar no pacote, fallback mínimo com a mesma
+   matemática de deadline (catch-up máx. 3, dívida descartada e
+   contada), p/ nunca voltar ao 1 quadro por rAF. */
+const PACING = window.Pacing || (() => {
+  const valid = (hz) => typeof hz === 'number' && isFinite(hz) && hz >= 10 && hz <= 240;
+  return {
+    MAX_CATCH_UP: 3,
+    rateFor: (system, coreHz) => valid(coreHz) ? coreHz
+      : (system === 'snes' || system === 'nes') ? 60.0988 : 60,
+    snapDisplayHz: (hz) => valid(hz) ? Math.round(hz) : 0,
+    formatHz: (hz, d) => valid(hz) ? hz.toFixed(d == null ? 2 : d).replace('.', ',') : '—',
+    createPacer: (opts) => {
+      let rate = valid(opts && opts.rateHz) ? opts.rateHz : 60;
+      let deadline = null, frames = 0, dropped = 0;
+      const period = () => 1000 / rate;
+      return {
+        rateHz: () => rate, periodMs: period,
+        totalFrames: () => frames, totalDropped: () => dropped,
+        setRate: (hz) => { if (valid(hz)) rate = hz; return rate; },
+        reset: (clear) => { deadline = null; if (clear) { frames = 0; dropped = 0; } },
+        nextInMs: (now) => deadline === null ? 0 : Math.max(0, deadline - now),
+        advance: (now) => {
+          const p = period();
+          if (deadline === null) { deadline = now + p; frames++; return { frames: 1, droppedNow: 0, nextInMs: p }; }
+          if (now < deadline) return { frames: 0, droppedNow: 0, nextInMs: deadline - now };
+          const due = Math.floor((now - deadline) / p) + 1;
+          if (due > 3) {
+            dropped += due - 3; frames += 3; deadline = now + p;
+            return { frames: 3, droppedNow: due - 3, nextInMs: p };
+          }
+          deadline += due * p; frames += due;
+          return { frames: due, droppedNow: 0, nextInMs: Math.max(0, deadline - now) };
+        }
+      };
+    }
+  };
+})();
+/* Pacer do caminho single-thread (o worker tem o dele, em worker.js,
+   com o mesmo pacing.js). rAF só agenda/apresenta. */
+const singlePacer = PACING.createPacer({ rateHz: 60.0988 });
+
+/* fps do jogo medido por quadros EMULADOS (não apresentados nem
+   chamadas de rAF): janela de ~500 ms sobre o total monotônico —
+   single-thread conta aqui, worker conta no cabeçalho do SAB. */
+function noteEmulatedTotal(total, now) {
+  if (total < state.emulatedTotal) { // jogo novo: recomeça a janela
+    state.emulatedTotal = total;
+    state.fpsWindowFrames = total;
+    state.fpsWindowAt = now;
+    state.gameFps = 0;
+    return;
+  }
+  state.emulatedTotal = total;
+  if (!state.fpsWindowAt) {
+    state.fpsWindowAt = now;
+    state.fpsWindowFrames = total;
+    return;
+  }
+  const elapsed = now - state.fpsWindowAt;
+  if (elapsed >= 500) {
+    const inst = (total - state.fpsWindowFrames) * 1000 / elapsed;
+    state.gameFps = ema(state.gameFps, inst, 0.5);
+    state.fpsWindowAt = now;
+    state.fpsWindowFrames = total;
+  }
+}
+function resetPacingCounters() {
+  singlePacer.reset(true);
+  state.gameFps = 0;
+  state.droppedFrames = 0;
+  state.emulatedTotal = 0;
+  state.fpsWindowAt = 0;
+  state.fpsWindowFrames = 0;
+}
 
 /* ================================================================== */
 /* BIOS persistida: OPFS preferido, IndexedDB como fallback.          */
@@ -1145,6 +1235,13 @@ const netplayUi = {
         name: meta.name, system: meta.system, size: meta.size,
         sha256: meta.sha256, bytes: meta.bytes || null
       } : null,
+      // Tamanho da sala ao criar (2..4, padrão 2); quem entra
+      // numa sala existente adota o tamanho dela.
+      maxPlayers: Math.max(2, Math.min(4,
+        parseInt(els.netplayPlayers ? els.netplayPlayers.value : '2', 10) || 2)),
+      // Transporte por sala: web cria sempre WebRTC (seletor
+      // travado na UI; UDP puro é só do app nativo).
+      transport: 'webrtc',
       delayMode: els.netplayDelayMode.value,
       manualDelay: Math.max(1, Math.min(8, parseInt(els.netplayDelay.value, 10) || 2)),
       checkFramebuffer: true, // web x web/PC-CPU: pixel também confere
@@ -1158,6 +1255,8 @@ const netplayUi = {
     const active = ['connecting', 'waiting', 'transferring', 'handshake', 'playing'].includes(stateName);
     els.btnNetplayCreate.disabled = active;
     els.btnNetplayConnect.disabled = active;
+    if (els.netplayPlayers) els.netplayPlayers.disabled = active;
+    if (els.netplayTransport) els.netplayTransport.disabled = true; // Web: WebRTC, travado
     els.btnNetplayDisconnect.disabled = !active;
     if (!active || stateName === 'playing') this.renderTransfer(null);
     if (stateName !== 'playing') {
@@ -1169,9 +1268,11 @@ const netplayUi = {
     this.stats = stats;
     els.netplayStats.textContent =
       'sala ' + (stats.room ? stats.room.id : '—') +
-      ' · jogador ' + (stats.player + 1) +
-      ' · ' + (stats.transport === 'p2p' ? 'P2P DataChannel'
-        : stats.transport === 'relay-fallback' ? 'RELAY (fallback: P2P falhou)'
+      ' · jogador ' + (stats.player + 1) + '/' +
+      (stats.playerCount || 2) +
+      ' · ' + (window.Netplay && window.Netplay.transportLabel
+        ? window.Netplay.transportLabel(
+            stats.effectiveTransport || stats.transport, stats.roomTransport)
         : stats.transport || 'conectando') +
       ' · RTT ' + stats.rttMs + ' ms (jitter ' + stats.jitterMs + ' ms)' +
       ' · delay ' + stats.delay + ' quadro(s)' +
@@ -1233,6 +1334,9 @@ const netplayUi = {
       if (cfg.room) localStorage.setItem('netplay-room', cfg.room);
       localStorage.setItem('netplay-name', cfg.name || '');
       localStorage.setItem('netplay-turn', els.netplayTurn.value.trim());
+      if (cfg.maxPlayers) {
+        localStorage.setItem('netplay-players', String(cfg.maxPlayers));
+      }
     } catch (e) { /* privado */ }
     if (!window.Netplay) {
       this.onStatus('error', 'netplay.js não carregou nesta página');
@@ -1248,12 +1352,15 @@ const netplayUi = {
     if (state.threadMode === 'worker') {
       opts.remoteCore = {
         prepare: () => npRequest('np-prepare'),
-        hello: async (delay, fb) => new Uint8Array(
-          await npRequest('np-hello', { delay, checkFramebuffer: fb })),
-        negotiate: (bytes, delay, fb) => npRequest('np-negotiate',
-          { bytes, delay, checkFramebuffer: fb }),
-        begin: (player, delay, fb) => npRequest('np-begin',
-          { player, delay, checkFramebuffer: fb }),
+        hello: async (delay, fb, playerCount) => new Uint8Array(
+          await npRequest('np-hello',
+            { delay, checkFramebuffer: fb, playerCount })),
+        negotiate: (bytes, delay, fb, playerCount) =>
+          npRequest('np-negotiate',
+            { bytes, delay, checkFramebuffer: fb, playerCount }),
+        begin: (player, delay, fb, playerCount) =>
+          npRequest('np-begin',
+            { player, delay, checkFramebuffer: fb, playerCount }),
         end: () => workerHost.worker.postMessage({ type: 'np-end' }),
         requestDelay: (frames) => workerHost.worker.postMessage(
           { type: 'np-delay', frames })
@@ -1288,6 +1395,17 @@ const netplayUi = {
     this.start(this.cfg({ create: true, room: els.netplayRoom.value.trim() || undefined }));
   },
   joinRoom(roomId) {
+    // Sala UDP puro não aceita web (botão já vem desabilitado na
+    // lista; aqui é a segunda trava, com o motivo na tela).
+    const known = this.rooms.find((r) => r.id === roomId);
+    if (known && window.Netplay && window.Netplay.roomTransportBadge) {
+      const badge = window.Netplay.roomTransportBadge(known);
+      if (!badge.canJoinWeb) {
+        this.onStatus('error', badge.reason +
+          ' (sala ' + roomId + ' é UDP puro, só app nativo)');
+        return;
+      }
+    }
     // Sem jogo (ou com outro jogo): entra igual — se o do host
     // tiver até 50 MB, recebe temporário P2P; acima, a sessão
     // bloqueia e pede o mesmo arquivo local pelo SHA-256.
@@ -1356,23 +1474,35 @@ const netplayUi = {
       const game = document.createElement('div');
       game.className = 'r-game';
       game.textContent = room.game || 'jogo não informado';
+      const badge = (window.Netplay && window.Netplay.roomTransportBadge)
+        ? window.Netplay.roomTransportBadge(room)
+        : { label: room.transport || 'relay', cls: 'relay',
+            canJoinWeb: room.transport !== 'udp',
+            reason: 'sala UDP puro não aceita web — escolha uma sala WebRTC' };
+      const badgeEl = document.createElement('span');
+      badgeEl.className = 'r-badge r-badge-' + badge.cls;
+      badgeEl.textContent = badge.label;
+      game.appendChild(badgeEl);
       const meta = document.createElement('div');
       meta.className = 'r-meta';
       const when = room.createdAt
         ? new Date(room.createdAt).toLocaleTimeString('pt-BR',
             { hour: '2-digit', minute: '2-digit' }) : '';
-      const roomMeta = room.gameTransfer || room.gameMeta || null;
+      const roomMeta = room.gameMeta || room.gameTransfer || null;
+      const roomMetaSize = roomMeta
+        ? (roomMeta.sizeBytes != null ? roomMeta.sizeBytes : roomMeta.size)
+        : null;
       meta.textContent =
         String(room.system || '?').toUpperCase() +
         ' · sala ' + room.id +
         ' · host ' + (room.host || '—') +
         ' · ' + room.players + '/' + room.maxPlayers + ' jogadores' +
         ' · delay ' + (room.delayMode === 'manual' ? 'manual ' + room.delay : 'automático') +
-        ' · ' + (room.transport === 'p2p' ? 'P2P' : 'relay') +
-        (roomMeta && roomMeta.size
-          ? ' · ' + (roomMeta.size / 1048576).toFixed(1).replace('.', ',') +
+        (badge.canJoinWeb ? '' : ' · ' + badge.reason) +
+        (roomMeta && roomMetaSize
+          ? ' · ' + (roomMetaSize / 1048576).toFixed(1).replace('.', ',') +
             ' MB' + (roomMeta.transferable === false ||
-              roomMeta.size > 50 * 1024 * 1024
+              roomMetaSize > 50 * 1024 * 1024
               ? ' (acima de 50 MB: precisa do mesmo arquivo local)'
               : ' (sem jogo? recebe temporário)')
           : ' · sem jogo? recebe temporário até 50 MB') +
@@ -1383,8 +1513,10 @@ const netplayUi = {
       join.className = 'r-join';
       const full = room.players >= room.maxPlayers;
       join.textContent = full ? 'Cheia'
+        : !badge.canJoinWeb ? 'UDP puro — só nativo'
         : this.hasLocalNetplayGame() ? 'Entrar' : 'Entrar (receber jogo)';
-      join.disabled = full;
+      join.disabled = full || !badge.canJoinWeb;
+      if (!badge.canJoinWeb) join.title = badge.reason;
       join.addEventListener('click', () => this.joinRoom(room.id));
       card.append(main, join);
       els.roomsList.appendChild(card);
@@ -1453,6 +1585,11 @@ function makeWasmCoreHere(instance, system, host) {
       if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
     },
     netplay: window.Netplay ? window.Netplay.makeWasmNetplayCore(ex) : null,
+    /* Refresh do sistema (NTSC/PAL/placa) p/ o pacing; sem o
+       export, pacing.js cai na tabela do sistema. */
+    targetFps() {
+      return typeof ex.emu_target_fps === 'function' ? ex.emu_target_fps() : 0;
+    },
     runFrame() {
       const t0 = performance.now();
       ex.emu_run_frame();
@@ -1490,6 +1627,7 @@ function makeDemoCoreHere(host) {
     netplay: null,
     open() { frame = 0; },
     setInput(player, b) { if (player === 0) buttons = b; },
+    targetFps() { return 60; }, // demo: 800 amostras/quadro a 48 kHz
     runFrame() {
       const t0 = performance.now();
       frame++;
@@ -1592,6 +1730,7 @@ const workerHost = {
       { type: 'open', system, game: gameBuffer, bios: biosBuffer, wasmUrls }, transfer);
   },
   setPaused(paused) { this.worker.postMessage({ type: 'pause', paused }); },
+  resetPacing() { if (this.worker) this.worker.postMessage({ type: 'reset-pacing' }); },
   writeInput(buttons, ax, ay) {
     Atomics.store(this.input, 0, buttons);
     Atomics.store(this.input, 1, Math.round(ax * 1000));
@@ -1608,7 +1747,13 @@ const workerHost = {
     this.staging.set(this.fbSab.subarray(0, w * h * 4));
     return { fb: this.staging, w, h,
              emuUs: Atomics.load(this.header, 3),
-             renderUs: Atomics.load(this.header, 4) };
+             renderUs: Atomics.load(this.header, 4),
+             // pacing (contrato worker.js): [9] alvo Hz x100,
+             // [10] dívida de catch-up descartada, [11] quadros
+             // emulados no total (fps do jogo, não do display)
+             targetHz: Atomics.load(this.header, 9) / 100,
+             droppedFrames: Atomics.load(this.header, 10),
+             emulatedTotal: Atomics.load(this.header, 11) };
   }
 };
 
@@ -1725,6 +1870,7 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
     }
   }
   state.paused = false;
+  resetPacingCounters(); // jogo novo: deadline e contadores do zero
   els.btnPause.textContent = '⏸ Pausar';
   setStatus('abrindo ' + name + ' [' + system + ']…');
 
@@ -2121,11 +2267,16 @@ function updateOverlay(now) {
     'emu ' + fmtMs(state.emuMs) + ' + render ' + fmtMs(state.renderMs) +
     ' + apres ' + fmtMs(state.apresMs) + ' = ' + fmtMs(total) + ' ms' +
     (state.apresKind ? ' (apres: ' + state.apresKind + ')' : '') + '\n' +
-    state.fps.toFixed(1).replace('.', ',') + ' fps · ' +
-    (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
+    'jogo ' + state.gameFps.toFixed(1).replace('.', ',') + ' fps' +
+    (state.targetHz ? ' (alvo ' + PACING.formatHz(state.targetHz, 2) + ' Hz)' : '') +
+    ' · display ' + (state.displayHz ? state.displayHz + ' Hz' : '— Hz') +
+    (state.droppedFrames ? ' · atraso descartado ' + state.droppedFrames + ' quadro(s)' : '') +
+    ' · ' + (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
     ' · ' + core + ' · raster CPU wasm\n' +
     (netplayUi.state === 'playing' && netplayUi.stats
-      ? 'netplay ' + (netplayUi.stats.transport === 'p2p' ? 'P2P' : 'relay-fallback') +
+      ? 'netplay ' + ((netplayUi.stats.effectiveTransport ||
+          netplayUi.stats.transport) === 'webrtc' ? 'WebRTC P2P'
+          : netplayUi.stats.effectiveTransport || 'relay-fallback') +
         ' · delay ' + netplayUi.stats.delay +
         (netplayUi.stats.delayMode === 'auto' ? ' auto' : ' manual') +
         ' · stalls ' + netplayUi.stats.stalls + '\n'
@@ -2136,26 +2287,69 @@ function updateOverlay(now) {
     (audio.underruns ? ' (underrun ' + audio.underruns + '/s)' : '');
 }
 
+/* rAF só agenda e apresenta — quem libera quadro emulado é o
+   pacing pela taxa do sistema (pacing.js). Numa TV 120/144 Hz o
+   rAF chama 120/144x/s, mas o jogo emula ~60,1 quadros/s (SNES
+   NTSC): nas chamadas sem quadro vencido, o canvas segura o último
+   quadro apresentado e nada é emulado nem amostrado de novo. */
 function mainLoop(now) {
   requestAnimationFrame(mainLoop);
+  // Hz do display: intervalo entre rAFs (medido, com snap p/ taxas
+  // comuns). É só diagnóstico do overlay — nunca manda no jogo.
+  if (state.lastRafAt > 0) {
+    const dt = now - state.lastRafAt;
+    if (dt >= 2 && dt <= 100) {
+      const inst = 1000 / dt;
+      state.displayHz = PACING.snapDisplayHz(
+        state.displayHz ? ema(state.displayHz, inst, 0.08) : inst);
+    }
+  }
+  state.lastRafAt = now;
   pollGamepad();
   const buttons = currentButtons();
 
   let frame = null;
   if (state.threadMode === 'worker') {
+    // Emulação no worker, com o pacer dele (timer por deadline);
+    // aqui só coleta entrada, drena áudio e apresenta o mais novo.
     workerHost.writeInput(buttons, inputState.ax, inputState.ay);
     if (!state.paused) frame = workerHost.pollFrame();
     audio.drainRing(workerHost.sab);
-  } else if (!state.paused && singleHost.core) {
-    const npRan = netplayUi.tickSingle(buttons, inputState.ax, inputState.ay);
-    if (npRan === null) {
-      const r = singleHost.runFrame(buttons, inputState.ax, inputState.ay);
-      if (r) frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
-    } else if (npRan > 0) {
-      const r = singleHost.core.publishFrame(performance.now(), performance.now());
-      frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+    if (frame) {
+      if (frame.targetHz) state.targetHz = frame.targetHz;
+      state.droppedFrames = frame.droppedFrames || 0;
+      noteEmulatedTotal(frame.emulatedTotal || 0, now);
     }
-    // npRan === 0: stall/buffer — segura o último quadro.
+  } else if (!state.paused && singleHost.core) {
+    const coreHz = typeof singleHost.core.targetFps === 'function'
+      ? singleHost.core.targetFps() : 0;
+    state.targetHz = PACING.rateFor(state.system, coreHz);
+    singlePacer.setRate(state.targetHz, now);
+    const adv = singlePacer.advance(now);
+    state.droppedFrames = singlePacer.totalDropped();
+    let emulatedNow = 0;
+    // Catch-up limitado (máx. 3): cada quadro vencido é emulado de
+    // verdade (áudio 1x por quadro, via publishFrame/runFrame);
+    // só o último é apresentado. Entrada é a amostrada neste rAF.
+    for (let i = 0; i < adv.frames; i++) {
+      const npRan = netplayUi.tickSingle(buttons, inputState.ax, inputState.ay);
+      if (npRan === null) {
+        const r = singleHost.runFrame(buttons, inputState.ax, inputState.ay);
+        if (r) {
+          frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+          emulatedNow += 1;
+        }
+      } else if (npRan > 0) {
+        const r = singleHost.core.publishFrame(performance.now(), performance.now());
+        frame = { fb: singleHost.fb, w: r.w, h: r.h, emuUs: r.emuUs, renderUs: r.renderUs };
+        emulatedNow += npRan;
+      }
+      // npRan === 0: stall/buffer do lockstep — segura o último
+      // quadro; o deadline já foi consumido, sem rajada depois.
+    }
+    if (emulatedNow > 0) {
+      noteEmulatedTotal(state.emulatedTotal + emulatedNow, now);
+    }
   }
 
   if (frame) {
@@ -2167,11 +2361,6 @@ function mainLoop(now) {
     state.renderMs = ema(state.renderMs, frame.renderUs / 1000, 0.12);
     state.apresMs = ema(state.apresMs, apres.ms, 0.12);
     state.apresKind = apres.kind;
-    if (state.lastPresentAt > 0) {
-      const inst = 1000 / Math.max(1, now - state.lastPresentAt);
-      state.fps = ema(state.fps, Math.min(inst, 240), 0.08);
-    }
-    state.lastPresentAt = now;
   }
   updateOverlay(now);
 }
@@ -2225,8 +2414,23 @@ function toggleFullscreen() {
 function togglePause() {
   state.paused = !state.paused;
   els.btnPause.textContent = state.paused ? '▶ Retomar' : '⏸ Pausar';
+  // Retomar não cobra o tempo pausado como dívida de catch-up.
+  if (!state.paused) {
+    singlePacer.reset(false);
+    state.fpsWindowAt = 0;
+  }
   if (state.threadMode === 'worker') workerHost.setPaused(state.paused);
 }
+/* Aba escondida: rAF para e o timer do worker é estrangulado.
+   Ao voltar, ressincroniza o deadline nos dois caminhos em vez
+   de descartar/contar o tempo escondido como atraso. */
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  singlePacer.reset(false);
+  state.fpsWindowAt = 0;
+  state.lastRafAt = 0;
+  if (state.threadMode === 'worker') workerHost.resetPacing();
+});
 
 function wireUi() {
   const openPicker = () => els.fileGame.click();
@@ -2313,6 +2517,12 @@ function wireUi() {
     els.netplayRoom.value = localStorage.getItem('netplay-room') || '';
     els.netplayName.value = localStorage.getItem('netplay-name') || '';
     els.netplayTurn.value = localStorage.getItem('netplay-turn') || '';
+    if (els.netplayPlayers) {
+      const savedPlayers = localStorage.getItem('netplay-players');
+      if (['2', '3', '4'].includes(savedPlayers)) {
+        els.netplayPlayers.value = savedPlayers;
+      }
+    }
     els.roomsUrl.value = els.netplayUrl.value;
   } catch (e) {
     els.netplayUrl.value = 'ws://127.0.0.1:3000/netplay';

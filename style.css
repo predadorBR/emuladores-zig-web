@@ -374,7 +374,16 @@ body { overscroll-behavior: none; }
 .room-card .r-main { min-width: 0; }
 .room-card .r-game { font-weight: 700; font-size: 17px; overflow-wrap: anywhere; }
 .room-card .r-meta { color: var(--muted); font-size: 13.5px; overflow-wrap: anywhere; }
+.room-card .r-badge {
+  display: inline-block; margin-left: 8px; padding: 1px 8px;
+  border: 1px solid var(--border); border-radius: 999px;
+  font-size: 12px; font-weight: 700; vertical-align: 2px;
+  color: var(--muted); background: var(--panel);
+}
+.room-card .r-badge-webrtc { color: var(--ok); border-color: var(--ok); }
+.room-card .r-badge-udp { color: var(--warn); border-color: var(--warn); }
 .room-card .r-join { flex: 0 0 auto; font-weight: 700; }
+.room-card .r-join[disabled] { opacity: .55; cursor: not-allowed; }
 .room-card .r-join:not([disabled]) { background: var(--accent); color: #201503; border-color: var(--accent); }
 .rooms-empty { color: var(--muted); padding: 18px 6px; font-size: 15px; }
 #netplay-overlay {
