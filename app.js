@@ -9,12 +9,19 @@
  *
  * Dois eixos independentes (gpu-raster.js):
  *   F9       = raster: CPU wasm ⇄ GPU WebGPU compute (SNES/NES/Mega
- *              Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos,
- *              demais na fila (PS1 próximo); padrão
+ *              Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn
+ *              prontos, demais na fila (N64 próximo); padrão
  *              GPU onde existe). Ligado, o core não rasteriza na CPU:
  *              o estado por scanline vem do worker/SAB (ou direto, no
  *              single-thread) e o compute reconstrói cada pixel aqui.
- *              Onde não existe, F9 declara e não mexe em nada.
+ *              PS1 é exceção: primitivas gravadas variáveis vêm na
+ *              fila ordenada do worker (ps1-raster.js, VRAM
+ *              persistente na GPU; exige worker+SAB — single-thread
+ *              declara CPU). Saturn: LineJob do VDP2 por linha +
+ *              snapshots VRAM/CRAM/LUT/FB do VDP1 (estado ~1,1 MiB
+ *              no SAB; single-thread declara CPU). Onde não
+ *              existe, F9 declara e não mexe
+ *              em nada.
  *   Shift+F9 = apresentação: automática -> Canvas2D -> WebGL1 ->
  *              WebGL2 -> WebGPU (só suportados; seletor ao lado dos
  *              botões faz o mesmo direto). A automática mede o ms de
@@ -70,7 +77,12 @@ const MAX_W = 1280, MAX_H = 720;
 const FB_OFFSET = 4096;
 const AUDIO_OFFSET = FB_OFFSET + MAX_W * MAX_H * 4;
 const AUDIO_FRAMES = 32768;
-const SAB_BYTES = AUDIO_OFFSET + AUDIO_FRAMES * 2 * 4;
+/* Disco sob demanda: região Range depois do áudio (contrato
+   com worker.js; cabeçalho [18..24] = estado/id/fileId/len/
+   offset/bytes prontos). */
+const RANGE_OFFSET = AUDIO_OFFSET + AUDIO_FRAMES * 2 * 4;
+const RANGE_BYTES = 256 * 1024;
+const SAB_BYTES = RANGE_OFFSET + RANGE_BYTES;
 
 const SYSTEM_IDS = {
   nes: 1, snes: 2, megadrive: 3, ps1: 4, n64: 5, saturn: 6, psp: 7,
@@ -130,11 +142,12 @@ const GR = window.GpuRaster || (() => {
   const reason = 'raster GPU indisponível: gpu-raster.js ausente no pacote';
   return {
     KIND: { none: 0, snes: 1, nes: 2, megadrive: 3, galaga: 4,
-            neogeo: 5, capcom: 6, konami: 7, umk3: 8 },
+            neogeo: 5, capcom: 6, konami: 7, umk3: 8, ps1: 9,
+            saturn: 10 },
     RASTER_READY: ['SNES', 'NES', 'Mega Drive', 'Galaga',
-                   'Neo Geo', 'Capcom CPS1', 'Konami', 'UMK3'],
+                   'Neo Geo', 'Capcom CPS1', 'Konami', 'UMK3', 'PS1'],
     RASTER_QUEUE: [],
-    readyText: () => 'SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3',
+    readyText: () => 'SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1',
     queueText: () => '',
     pendingReason: () => reason,
     coreRefusedReason: () => reason,
@@ -185,7 +198,23 @@ function rasterKindForSystem(system) {
     : system === 'neogeo' ? GR.KIND.neogeo
     : system === 'capcom' ? GR.KIND.capcom
     : system === 'konami' ? GR.KIND.konami
-    : system === 'umk3' ? GR.KIND.umk3 : GR.KIND.none;
+    : system === 'umk3' ? GR.KIND.umk3
+    : system === 'ps1' ? GR.KIND.ps1
+    : system === 'saturn' ? GR.KIND.saturn : GR.KIND.none;
+}
+/* Raster GPU do PS1 (kind=9): módulo próprio ps1-raster.js
+ * (VRAM persistente + primitivas gravadas, fila ordenada do
+ * worker). Sem o arquivo, PS1 segue CPU wasm declarado. */
+const PR = window.Ps1Raster || null;
+let ps1Raster = null;        // instância Ps1Raster (device WebGPU)
+let ps1RasterError = '';
+let ps1Queue = [];           // quadros/trechos aguardando aplicar
+let ps1LastFrame = null;     // último quadro da fila (seq/scan)
+function ps1Ack(seq) {
+  if (workerHost.header) {
+    Atomics.store(workerHost.header, 15, seq | 0);
+    Atomics.notify(workerHost.header, 15);
+  }
 }
 
 const state = {
@@ -225,7 +254,10 @@ const state = {
   lastRafAt: 0,
   fpsWindowAt: 0, fpsWindowFrames: 0, emulatedTotal: 0,
   biosPickSystem: null,
-  wasmFile: null
+  wasmFile: null,
+  // Disco sob demanda (biblioteca PSP/PS1/Saturn/PS2): sessão
+  // de leitores Range + contadores p/ overlay/status.
+  discRange: null
 };
 
 /* Overlay F8 (overlay-mode.js, carregado antes): completo ->
@@ -538,6 +570,20 @@ const KEY_BITS = {
   KeyQ: BIT.l, KeyW: BIT.r, Enter: BIT.start,
   ShiftLeft: BIT.select, ShiftRight: BIT.select
 };
+/* Arcades (Neo Geo/Capcom/Konami/Galaga/UMK3): A e X do P1
+   invertidos (pedido do Abner, 2026-12-26) — tecla A faz o que
+   a tecla X fazia e vice-versa; no gamepad, botão A e botão X
+   trocam entre si. Consoles ficam como estão e o toque
+   rotulado A/X não muda. A troca do teclado é aplicada na
+   leitura (currentButtons), não no keydown: trocar de jogo com
+   a tecla segurada não deixa bit preso. */
+const ARCADE_SYSTEMS = ['neogeo', 'capcom', 'konami', 'galaga', 'umk3'];
+function isArcadeSystem(system) { return ARCADE_SYSTEMS.includes(system); }
+function swapMaskBits(mask, bit1, bit2) {
+  const b1 = (mask >> bit1) & 1, b2 = (mask >> bit2) & 1;
+  if (b1 === b2) return mask;
+  return mask ^ ((1 << bit1) | (1 << bit2));
+}
 
 function pollGamepad() {
   inputState.pad = 0;
@@ -547,7 +593,10 @@ function pollGamepad() {
   for (const pad of pads) {
     if (!pad || !pad.connected) continue;
     // mapeamento padrão: 0=baixo(B) 1=direita(A) 2=esquerda(Y) 3=topo(X)
-    const map = [[0, BIT.b], [1, BIT.a], [2, BIT.y], [3, BIT.x],
+    // Nos arcades os botões A/X do gamepad trocam entre si.
+    const arcade = isArcadeSystem(state.system);
+    const map = [[0, BIT.b], [1, arcade ? BIT.x : BIT.a], [2, BIT.y],
+                 [3, arcade ? BIT.a : BIT.x],
                  [4, BIT.l], [5, BIT.r], [6, BIT.l2], [7, BIT.r2],
                  [8, BIT.select], [9, BIT.start],
                  [12, BIT.up], [13, BIT.down], [14, BIT.left], [15, BIT.right]];
@@ -564,7 +613,13 @@ function pollGamepad() {
     break; // P1 = primeiro gamepad conectado
   }
 }
-function currentButtons() { return inputState.kb | inputState.touch | inputState.pad; }
+function currentButtons() {
+  // Tecla X alimenta BIT.a e tecla A alimenta BIT.y no genérico;
+  // nos arcades trocar esses dois bits do teclado inverte A/X.
+  const kb = isArcadeSystem(state.system)
+    ? swapMaskBits(inputState.kb, BIT.a, BIT.y) : inputState.kb;
+  return kb | inputState.touch | inputState.pad;
+}
 
 /* ================================================================== */
 /* Apresentação em cadeia: WebGPU -> WebGL2 -> WebGL1 -> Canvas2D.    */
@@ -1063,8 +1118,9 @@ function activePresenter() { return presenters[state.activePresenterId]; }
    WebGPU ou shader recusado: raster CPU declarado. */
 let gpuRaster = null;
 let gpuRasterError = '';
-function webgpuRasterAvailable() {
-  return !!(gpuRaster && !gpuRaster.lost &&
+function webgpuRasterAvailable(system) {
+  const inst = system === 'ps1' ? ps1Raster : gpuRaster;
+  return !!(inst && !inst.lost &&
     presenters.webgpu && presenters.webgpu.ok);
 }
 /* Motivo real de não haver raster GPU por falta de WebGPU —
@@ -1072,8 +1128,13 @@ function webgpuRasterAvailable() {
  * automática em WebGL2 NÃO entra aqui: com device WebGPU de pé o
  * raster GPU liga e apresenta em WebGL2 com readback declarado;
  * só a ausência do device/contexto bloqueia. */
-function webgpuRasterReason() {
-  if (webgpuRasterAvailable()) return '';
+function webgpuRasterReason(system) {
+  if (webgpuRasterAvailable(system)) return '';
+  if (system === 'ps1' && !PR)
+    return 'ps1-raster.js ausente no pacote (raster do PS1)';
+  if (system === 'ps1' && ps1RasterError)
+    return 'WebGPU presente, mas o raster GPU do PS1 falhou ' +
+      'ao criar (' + ps1RasterError + ')';
   if (gpuRasterError)
     return 'WebGPU presente, mas o raster GPU falhou ao criar (' +
       gpuRasterError + ')';
@@ -1089,11 +1150,26 @@ function webgpuRasterReason() {
   return 'sem device WebGPU p/ o raster (apresentação segue)';
 }
 function rasterAvailabilityFor(system) {
+  /* PS1: sync de leitura de VRAM bloqueia o worker
+     (Atomics.wait) — single-thread não pode bloquear a
+     thread principal, então declara CPU wasm. */
+  if (system === 'ps1' && state.threadMode === 'single') {
+    return { available: false, code: 'ps1-single',
+      reason: 'raster GPU do PS1 exige worker+SAB (sync de ' +
+        'VRAM bloqueante); single-thread segue CPU wasm' };
+  }
+  /* Saturn: estado do raster (~1,1 MiB/quadro) viaja no SAB
+     do worker; single-thread declara CPU wasm. */
+  if (system === 'saturn' && state.threadMode === 'single') {
+    return { available: false, code: 'saturn-single',
+      reason: 'raster GPU do Saturn exige worker+SAB (estado ' +
+        'VDP1/VDP2 por quadro); single-thread segue CPU wasm' };
+  }
   return GR.rasterAvailability({
     kind: rasterKindForSystem(system),
     system: system || null, // null = nenhum jogo escolhido ainda
-    webgpu: webgpuRasterAvailable(),
-    webgpuReason: webgpuRasterReason()
+    webgpu: webgpuRasterAvailable(system),
+    webgpuReason: webgpuRasterReason(system)
   });
 }
 function netplayActive() {
@@ -1275,6 +1351,25 @@ async function initPresenters() {
       console.log('[raster GPU] indisponível:', gpuRasterError);
     }
   }
+  /* Raster do PS1 (kind=9, módulo ps1-raster.js) sobre o
+     mesmo device/canvas; falha isolada: só o PS1 fica CPU. */
+  ps1Raster = null;
+  ps1RasterError = '';
+  if (presenters.webgpu.ok && PR && PR.Ps1Raster) {
+    try {
+      ps1Raster = await PR.Ps1Raster.create({
+        device: presenters.webgpu.device,
+        context: presenters.webgpu.context,
+        format: presenters.webgpu.format,
+        presentWgsl: GR.PRESENT_WGSL,
+        viewportRect: GR.viewportRect
+      });
+    } catch (e) {
+      ps1Raster = null;
+      ps1RasterError = e && e.message ? e.message : String(e);
+      console.log('[raster GPU PS1] indisponível:', ps1RasterError);
+    }
+  }
   refreshAxesForSystem(state.system);
   applyPresentation();
   return choice;
@@ -1304,7 +1399,7 @@ function applyPresentation() {
     els.btnRaster.setAttribute('aria-pressed',
       state.axes.raster === 'gpu' ? 'true' : 'false');
     els.btnRaster.title = 'F9 — alterna SÓ o raster: CPU wasm ⇄ ' +
-      'GPU WebGPU (compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos; ' +
+      'GPU WebGPU (compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn prontos; ' +
       'demais ' +
       'na fila). Não mexe na apresentação' +
       (state.axes.rasterAvailable ? ''
@@ -1349,6 +1444,8 @@ function handlePresenterLost(id, reason) {
   let rasterMsg = '';
   if (id === 'webgpu' && state.axes.raster === 'gpu') {
     gpuRaster = null;
+    ps1Raster = null; // mesmo device: VRAM do PS1 se perdeu
+    ps1Queue = [];
     forceRasterCpu('raster GPU indisponível: ' + reason);
     sendRasterToCore(); // core volta a rasterizar na CPU
     rasterMsg = ' · raster voltou p/ CPU wasm [F9]';
@@ -1404,6 +1501,15 @@ function presentFrameInner(fbBytes, w, h) {
    null (async/erro/skip — quem chama não atualiza ms). */
 let readbackInFlight = false;
 function presentGpuFrame(frame) {
+  const gpuState = frame.gpuState;
+  /* PS1 (kind=9): fila ordenada de primitivas do worker
+     (ps1Queue) sobre VRAM persistente — ramo próprio no
+     ps1-raster.js, sem readback no WebGPU e com readback
+     declarado fora dele (fila nunca se perde: readback
+     ocupado só adia a apresentação, comandos acumulam). */
+  if (gpuState && gpuState.kind === GR.KIND.ps1) {
+    return presentPs1Frame(frame);
+  }
   if (!gpuRaster || gpuRaster.lost) {
     forceRasterCpu('raster GPU indisponível: ' +
       (gpuRasterError || 'device WebGPU perdido') +
@@ -1413,7 +1519,6 @@ function presentGpuFrame(frame) {
       GR.presenterLabel(state.axes, state.activePresenterId));
     return null;
   }
-  const gpuState = frame.gpuState;
   /* Estáticos por geração (Neo Geo/Capcom/Konami): quadro cuja ROM
      gráfica
      ainda não chegou à GPU é pulado declarado (último quadro
@@ -1493,6 +1598,105 @@ function presentGpuFrame(frame) {
       GR.presenterLabel(state.axes, state.activePresenterId));
   });
   return null;
+}
+
+function presentPs1Frame(frame) {
+  if (!ps1Raster || ps1Raster.lost) {
+    ps1Queue = [];
+    forceRasterCpu('raster GPU do PS1 indisponível: ' +
+      (ps1RasterError || 'device WebGPU perdido') +
+      ' — segue CPU wasm');
+    sendRasterToCore();
+    setStatus(state.rasterNote + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId));
+    return null;
+  }
+  if (!GR.needsReadback(state.axes, state.activePresenterId)) {
+    try {
+      const frames = ps1Queue.splice(0);
+      if (!frames.length) frames.push(frame.gpuState); // repintar
+      const dst = presentationDstSize();
+      const r = ps1Raster.presentQueue(frames,
+        { dstW: dst.w, dstH: dst.h, stretch: state.stretch });
+      ps1Ack(ps1Raster.appliedSeq);
+      state.lastFrame = { type: 'gpu', gpuState: frame.gpuState,
+        w: r.width, h: r.height };
+      return { renderMs: r.renderMs, renderKind: r.renderKind,
+        apresMs: r.apresMs, apresKind: 'escala+blit WebGPU',
+        readbackMs: null };
+    } catch (e) {
+      ps1Queue = [];
+      forceRasterCpu('raster GPU do PS1 falhou (' +
+        (e && e.message ? e.message : e) + ') — segue CPU wasm');
+      sendRasterToCore();
+      setStatus(state.rasterNote + ' · apresentação intacta: ' +
+        GR.presenterLabel(state.axes, state.activePresenterId));
+      return null;
+    }
+  }
+  if (readbackInFlight) { state.readbackSkipped++; return null; }
+  readbackInFlight = true;
+  const token = state.frameToken;
+  const frames = ps1Queue.splice(0);
+  if (!frames.length) frames.push(frame.gpuState);
+  const emuMs = frame.emuUs / 1000;
+  const promise = ps1Raster.rasterizeQueueToCpu(frames);
+  ps1Ack(ps1Raster.appliedSeq); // comandos aplicados (sync)
+  promise.then((rb) => {
+    readbackInFlight = false;
+    if (token !== state.frameToken) return;
+    const apres = presentFrame(rb.fb, rb.width, rb.height);
+    state.fbW = rb.width;
+    state.fbH = rb.height;
+    state.lastFrame = { type: 'fb', fb: rb.fb,
+      w: rb.width, h: rb.height };
+    state.emuMs = ema(state.emuMs, emuMs, 0.12);
+    state.renderMs = ema(state.renderMs,
+      rb.renderMs + rb.readbackMs, 0.12);
+    state.renderKind = rb.renderKind;
+    state.readbackMs = state.readbackMs === null
+      ? rb.readbackMs : ema(state.readbackMs, rb.readbackMs, 0.12);
+    state.apresMs = ema(state.apresMs, apres.ms, 0.12);
+    state.apresKind = apres.kind;
+  }).catch((e) => {
+    readbackInFlight = false;
+    forceRasterCpu('readback do raster GPU do PS1 falhou (' +
+      (e && e.message ? e.message : e) + ') — segue CPU wasm');
+    sendRasterToCore();
+    setStatus(state.rasterNote + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId));
+  });
+  return null;
+}
+
+/* Sync do PS1 pedido pelo worker (jogo leu a VRAM ou F9
+   desligando): aplica a fila até o seq pedido e baixa a
+   VRAM p/ a região do fb do SAB, acordando o worker
+   (header [16]: 2 pronto / 3 falhou, id em [17]). */
+async function handlePs1Sync(msg) {
+  const header = workerHost.header;
+  const finish = (code) => {
+    if (!header) return;
+    if (Atomics.load(header, 17) === (msg.id | 0)) {
+      Atomics.store(header, 16, code);
+      Atomics.notify(header, 16);
+    }
+  };
+  try {
+    if (!ps1Raster || ps1Raster.lost || !workerHost.fbSab)
+      throw new Error('raster PS1 indisponível p/ sync');
+    const frames = [];
+    while (ps1Queue.length && ps1Queue[0].seq <= msg.seq)
+      frames.push(ps1Queue.shift());
+    if (frames.length) ps1Raster.applyQueue(frames, false);
+    ps1Ack(ps1Raster.appliedSeq);
+    const bytes = await ps1Raster.downloadVram();
+    workerHost.fbSab.set(bytes);
+    finish(2);
+  } catch (e) {
+    console.log('[raster GPU PS1] sync falhou:', e.message);
+    finish(3);
+  }
 }
 
 /* Repinta o último quadro no caminho/proporção novos — sem isso,
@@ -2070,7 +2274,14 @@ async function fetchWasmBytes(url) {
 async function loadWasmCoreHere(system, wasmUrls, host) {
   const imports = { env: {
     emu_log: (ptr, len) => console.log('[core] emu_log(' + ptr + ', ' + len + ')'),
-    emu_now_ms: () => performance.now()
+    emu_now_ms: () => performance.now(),
+    /* Raster PS1 não liga no single-thread (sync bloqueante);
+       se disparar, recusa = replay na CPU + resync no core. */
+    emu_ps1_gpu_sync: () => -1,
+    /* Disco sob demanda exige worker+SAB (leitura bloqueante);
+       single-thread declara e a biblioteca oferece baixar
+       inteiro só com escolha explícita. */
+    emu_disc_range_read: () => -1
   } };
   let lastErr = null;
   for (const url of wasmUrls) {
@@ -2125,6 +2336,12 @@ function makeWasmCoreHere(instance, system, host) {
         rasterApplied = false;
         return { applied: false, kind: 0,
           reason: 'core sem exports emu_gpu_raster_* (wasm antigo?)' };
+      }
+      if (on && system === 'ps1') {
+        rasterApplied = false;
+        return { applied: false, kind: 0,
+          reason: 'raster GPU do PS1 exige worker+SAB (sync de ' +
+            'VRAM bloqueante); single-thread segue CPU wasm' };
       }
       rasterApplied = ex.emu_gpu_raster_set_enabled(on ? 1 : 0) === 1;
       const kind = typeof ex.emu_gpu_raster_kind === 'function'
@@ -2248,6 +2465,7 @@ function makeDemoCoreHere(host) {
 /* ================================================================== */
 const workerHost = {
   worker: null, sab: null, header: null, input: null, fbSab: null,
+  rangeSab: null,
   _openWaiters: [],
   waitOpened(timeoutMs) {
     return new Promise((resolve, reject) => {
@@ -2278,6 +2496,7 @@ const workerHost = {
     this.header = new Int32Array(this.sab, 0, 64);
     this.input = new Int32Array(this.sab, 256, 64);
     this.fbSab = new Uint8Array(this.sab, FB_OFFSET, MAX_W * MAX_H * 4);
+    this.rangeSab = new Uint8Array(this.sab, RANGE_OFFSET, RANGE_BYTES);
     this.worker = new Worker(new URL('worker.js', location.href));
     this.worker.onmessage = (ev) => {
       const msg = ev.data || {};
@@ -2316,6 +2535,36 @@ const workerHost = {
             sendRasterToCore();
           }
         }
+      } else if (msg.type === 'ps1-frame') {
+        /* Primitivas do PS1 (kind=9) na fila ordenada; o
+           header do SAB só anuncia seq/dims/tempos. Overflow
+           do gravador: aplica o que veio e volta p/ CPU
+           declarado (worker baixa a VRAM ao desligar). */
+        const frame = { kind: GR.KIND.ps1, seq: msg.seq,
+          gen: msg.gen, width: msg.width, height: msg.height,
+          scan: msg.scan, overflow: msg.overflow,
+          cmds: new Uint32Array(msg.cmds),
+          pokes: new Uint32Array(msg.pokes),
+          batches: new Uint32Array(msg.batches),
+          base: msg.base ? new Uint8Array(msg.base) : null };
+        ps1Queue.push(frame);
+        ps1LastFrame = frame;
+        if (msg.overflow && state.axes.raster === 'gpu') {
+          forceRasterCpu('raster GPU do PS1 estourou o ' +
+            'gravador de primitivas — segue CPU wasm');
+          sendRasterToCore();
+          setStatus(state.rasterNote + ' · apresentação intacta: ' +
+            GR.presenterLabel(state.axes, state.activePresenterId));
+        }
+      } else if (msg.type === 'ps1-sync') {
+        handlePs1Sync(msg);
+      } else if (msg.type === 'disc-range') {
+        handleDiscRangeRead(msg);
+      } else if (msg.type === 'ps1-reset') {
+        ps1Queue = [];
+        ps1LastFrame = null;
+        if (ps1Raster) ps1Raster.invalidate();
+        ps1Ack(msg.seq || 0); // destrava o backpressure
       } else if (msg.type === 'demo') {
         state.coreKind = 'demo';
         setStatus(msg.text);
@@ -2354,6 +2603,24 @@ const workerHost = {
        só aplica depois do np-end. */
     this.worker.postMessage(
       { type: 'open', system, game: gameBuffer, bios: biosBuffer, wasmUrls,
+        gpuRasterWanted: state.axes.raster === 'gpu',
+        gpuRasterApply: !netplayActive() }, transfer);
+  },
+  /* Disco sob demanda: só o descritor (nome + tracks) vai ao
+     worker; os bytes vêm depois, intervalo a intervalo, pelo
+     pedido disc-range (handleDiscRangeRead). */
+  openDisc(system, descriptorBytes, biosBytes, wasmUrls) {
+    const biosBuffer = biosBytes ? biosBytes.slice().buffer : null;
+    const descBuffer = descriptorBytes.buffer.slice(
+      descriptorBytes.byteOffset,
+      descriptorBytes.byteOffset + descriptorBytes.byteLength);
+    const transfer = biosBuffer ? [descBuffer, biosBuffer] : [descBuffer];
+    state.lastFrameSeq = -1;
+    state.lastFrame = null;
+    this.tornRepeats = 0;
+    this.worker.postMessage(
+      { type: 'open', system, discDescriptor: descBuffer,
+        bios: biosBuffer, wasmUrls,
         gpuRasterWanted: state.axes.raster === 'gpu',
         gpuRasterApply: !netplayActive() }, transfer);
   },
@@ -2415,6 +2682,19 @@ const workerHost = {
         state.lastFrameSeq = seq;
         return null;
       }
+      if (rasterKind === GR.KIND.ps1) {
+        /* PS1: [13] = seq na fila de primitivas (postMessage).
+           Se a mensagem ainda não chegou, espera o próximo
+           rAF sem consumir o seq do SAB. Metadados só valem
+           com o seqlock estável, igual aos outros kinds. */
+        const ps1Seq = Atomics.load(this.header, 13) | 0;
+        if (!stable()) continue;
+        if (!ps1LastFrame || ps1LastFrame.seq < ps1Seq)
+          return null;
+        state.lastFrameSeq = seq;
+        return { fb: this.staging, w, h, gpuState: ps1LastFrame,
+                 rasterKind, ...meta, renderUs: 0 };
+      }
       const stateBytes = rasterKind
         ? Math.min(Atomics.load(this.header, 13) | 0, this.staging.length)
         : 0;
@@ -2444,6 +2724,67 @@ const workerHost = {
 /* ================================================================== */
 /* Abrir jogo                                                          */
 /* ================================================================== */
+/* ================================================================== */
+/* Disco sob demanda (biblioteca PSP/PS1/Saturn/PS2)                   */
+/* O core no worker pede intervalos exatos; aqui a main busca só       */
+/* esses bytes por HTTP Range (disc-range.js: 206 conferido, cache    */
+/* LRU memória + OPFS, contadores) e entrega pela região Range do     */
+/* SAB. Nada baixa o arquivo inteiro em segundo plano.                 */
+/* ================================================================== */
+function discStats() {
+  if (!state.discRange || !window.DiscRange) return null;
+  return DiscRange.sumStats(state.discRange.readers);
+}
+function discProgressStatus() {
+  const session = state.discRange;
+  if (!session || !session.opening) return;
+  const now = performance.now();
+  if (now - session.lastStatusAt < 250) return;
+  session.lastStatusAt = now;
+  const stats = discStats();
+  if (stats) {
+    setStatus('abrindo sob demanda: ' + session.name + ' · ' +
+      DiscRange.statsLine(stats) + ' · Esc cancela');
+  }
+}
+async function handleDiscRangeRead(msg) {
+  const session = state.discRange;
+  const reader = session && session.readers[msg.fileId];
+  let ok = false;
+  try {
+    if (!reader) throw new Error('leitor Range desconhecido: ' + msg.fileId);
+    const bytes = await reader.read(msg.offset, msg.len);
+    if (bytes.length !== msg.len) throw new Error('intervalo curto');
+    workerHost.rangeSab.set(bytes);
+    ok = true;
+  } catch (e) {
+    console.log('[disc-range]', e && e.message ? e.message : e);
+    if (session) session.lastError = e && e.message ? e.message : String(e);
+  }
+  if (!workerHost.header) return;
+  /* Só responde ao pedido corrente (cancelar/trocar de jogo
+     invalida o id no worker). */
+  if (Atomics.load(workerHost.header, 19) !== msg.id) return;
+  Atomics.store(workerHost.header, 24, ok ? msg.len : 0);
+  Atomics.store(workerHost.header, 18, ok ? 2 : 3);
+  Atomics.notify(workerHost.header, 18);
+  discProgressStatus();
+}
+function cancelDiscRange() {
+  const session = state.discRange;
+  if (!session) return false;
+  for (const reader of session.readers) reader.cancel();
+  if (workerHost.header &&
+      Atomics.load(workerHost.header, 18) === 1) {
+    Atomics.store(workerHost.header, 24, 0);
+    Atomics.store(workerHost.header, 18, 3);
+    Atomics.notify(workerHost.header, 18);
+  }
+  setStatus('disco sob demanda cancelado: ' + session.name +
+    ' (intervalos já lidos ficam no cache p/ retomar)');
+  return true;
+}
+
 function wasmUrlsFor(system) {
   const override = new URLSearchParams(location.search).get('wasm');
   if (override) return [new URL(override, location.href).href];
@@ -2537,7 +2878,7 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
   // (até 50 MiB; acima, só meta/hash p/ anunciar e bloquear a
   // transferência). Temporário recebido não guarda bytes.
   state.gameMeta = null;
-  if (['snes', 'nes'].includes(system) && window.Netplay) {
+  if (!opts.disc && ['snes', 'nes'].includes(system) && window.Netplay) {
     try {
       const view = new Uint8Array(gameBuffer);
       const sha256 = opts.sha256 || await window.Netplay.sha256Hex(view);
@@ -2561,6 +2902,9 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
   state.lastFrame = null;
   state.frameToken++;
   state.readbackSkipped = 0;
+  ps1Queue = [];
+  ps1LastFrame = null;
+  if (ps1Raster) ps1Raster.invalidate();
   els.btnPause.textContent = '⏸ Pausar';
   setStatus('abrindo ' + name + ' [' + system + ']…');
 
@@ -2587,9 +2931,22 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
   els.dropzone.hidden = true;
 
   if (state.threadMode === 'worker') {
-    const opened = opts.awaitOpened ? workerHost.waitOpened() : null;
-    workerHost.open(system, gameBuffer, biosBytes, wasmUrlsFor(system));
+    const opened = opts.awaitOpened
+      ? workerHost.waitOpened(opts.disc ? 180000 : 20000) : null;
+    if (opts.disc) {
+      workerHost.openDisc(system, opts.disc.descriptor, biosBytes,
+        wasmUrlsFor(system));
+    } else {
+      workerHost.open(system, gameBuffer, biosBytes, wasmUrlsFor(system));
+    }
     if (opened) await opened;
+  } else if (opts.disc) {
+    state.coreKind = 'erro';
+    setStatus('erro: disco sob demanda exige worker+SAB ' +
+      '(crossOriginIsolated); neste modo single-thread ele não ' +
+      'lê bloqueando — iPhone antigo/iOS 15 sem SAB fica sem ' +
+      'sob demanda, só download inteiro escolhido à mão');
+    if (opts.awaitOpened) throw new Error('disco sob demanda sem worker+SAB');
   } else {
     try {
       await singleHost.open(system, new Uint8Array(gameBuffer), biosBytes, wasmUrlsFor(system));
@@ -2773,7 +3130,11 @@ function renderCatalog() {
     const meta = document.createElement('span');
     meta.className = 'g-meta';
     meta.textContent = (g.maxPlayers || 2) + 'P · ' +
-      String(g.rom).split('/').pop();
+      String(g.rom).split('/').pop() +
+      (g.size > 1048576 ? ' · ' + (g.size / 1048576).toFixed(1)
+        .replace('.', ',') + ' MiB' : '') +
+      (window.DiscRange && DiscRange.isDiscSystem(g.system)
+        ? ' · sob demanda' : '');
     card.append(chip, name, meta);
     if (catalog.downloading === g.id) card.disabled = true;
     card.addEventListener('click', () => {
@@ -2805,6 +3166,7 @@ async function loadCatalog() {
         rom: g.rom,
         bios: g.bios || null, // opcional: caminho explícito da BIOS no servidor
         maxPlayers: g.maxPlayers || 2,
+        size: g.size || 0, // servidor revisado; 0 = antigo
         core: g.core,
         system: catalogSystem(g.core)
       }))
@@ -2870,6 +3232,108 @@ async function fetchWithProgress(url, label) {
   for (const c of chunks) { joined.set(c, off); off += c.length; }
   return joined.buffer;
 }
+/* Abre jogo de disco da biblioteca sob demanda: probe Range
+   206 em cada arquivo/track, descritor p/ o core e abertura
+   aguardada (progresso = bytes lidos, Esc cancela; intervalos
+   ficam no cache OPFS/memória p/ retomar). .cue Saturn abre
+   todas as tracks; PS1/PS2 só a de dados (o Disc deles é
+   imagem única, CD-DA extra declarado). */
+async function openCatalogDiscRange(game, bios) {
+  const cache = await DiscRange.createOpfsCache();
+  const readers = [];
+  const onProgress = () => discProgressStatus();
+  const mkReader = (rom, expectedSize) => {
+    const reader = new DiscRange.RangeReader(romUrl(rom), {
+      expectedSize: expectedSize || 0,
+      cache,
+      onProgress
+    });
+    readers.push(reader);
+    return reader;
+  };
+  state.discRange = {
+    name: game.name,
+    system: game.system,
+    readers,
+    opening: true,
+    lastStatusAt: 0,
+    lastError: '',
+    cacheKind: cache ? 'OPFS' : 'memória (sem OPFS gravável neste navegador)'
+  };
+  try {
+    setStatus('abrindo sob demanda: ' + game.name +
+      ' · conferindo HTTP Range no servidor… · Esc cancela');
+    const tracks = []; // {reader,isAudio,pregap}
+    if (/\.cue$/i.test(game.rom)) {
+      const cueReader = mkReader(game.rom, game.size || 0);
+      await cueReader.probe();
+      if (cueReader.total > 1024 * 1024)
+        throw new Error('.cue grande demais (' + cueReader.total + ' bytes)');
+      const cueBytes = await cueReader.read(0, cueReader.total);
+      const cueText = new TextDecoder().decode(cueBytes);
+      const parsed = DiscRange.parseCue(cueText);
+      if (!parsed.length) throw new Error('.cue sem tracks reconhecíveis');
+      const dir = game.rom.replace(/\\/g, '/')
+        .split('/').slice(0, -1).join('/');
+      const chosen = game.system === 'saturn' ? parsed : [parsed[0]];
+      if (game.system !== 'saturn' && parsed.length > 1) {
+        setStatus('aviso: ' + game.name + ' tem ' + parsed.length +
+          ' tracks; sob demanda só a de dados nesta etapa ' +
+          '(CD-DA extra fora, declarado)');
+      }
+      /* O leitor do .cue sai da sessão: contadores dele já
+         entraram no progresso, mas o core só pede tracks. */
+      readers.splice(readers.indexOf(cueReader), 1);
+      const cueStats = cueReader.stats;
+      for (const track of chosen) {
+        const file = String(track.file).split(/[\\/]/).pop();
+        const rom = (dir ? dir + '/' : '') + file;
+        const reader = mkReader(rom, 0);
+        await reader.probe();
+        tracks.push({
+          reader,
+          isAudio: !!track.isAudio,
+          pregap: track.pregapSectors || 0
+        });
+      }
+      /* Reaproveita os bytes do .cue nos contadores da sessão
+         (transferidos de verdade, não escondidos). */
+      if (tracks.length) {
+        tracks[0].reader.stats.requests += cueStats.requests;
+        tracks[0].reader.stats.range206 += cueStats.range206;
+        tracks[0].reader.stats.bytesTransferred +=
+          cueStats.bytesTransferred;
+      }
+    } else {
+      const reader = mkReader(game.rom, game.size || 0);
+      await reader.probe();
+      tracks.push({ reader, isAudio: false, pregap: 0 });
+    }
+    const fileName = game.rom.split('/').pop();
+    const lines = [fileName];
+    tracks.forEach((track, i) => {
+      lines.push(i + ' ' + track.reader.total + ' ' +
+        (track.isAudio ? 1 : 0) + ' ' + track.pregap);
+    });
+    const descriptor = new TextEncoder().encode(lines.join('\n'));
+    state.currentRom = game.rom;
+    discProgressStatus();
+    await openGameBytes(fileName, new ArrayBuffer(0), game.system,
+      bios, { awaitOpened: true, disc: { descriptor } });
+    state.discRange.opening = false;
+    const stats = discStats();
+    setStatus('rodando sob demanda: ' + game.name + ' · ' +
+      DiscRange.statsLine(stats) + ' · cache ' +
+      state.discRange.cacheKind);
+  } catch (e) {
+    state.discRange.opening = false;
+    const detail = state.discRange.lastError &&
+      !String(e.message || '').includes(state.discRange.lastError)
+      ? ' (' + state.discRange.lastError + ')' : '';
+    throw new Error(e.message + detail);
+  }
+}
+
 async function openCatalogGame(game) {
   if (catalog.downloading) return;
   if (!platformInWebCore(game.system)) {
@@ -2896,6 +3360,42 @@ async function openCatalogGame(game) {
         setStatus('aviso: ' + bios.error +
           ' Seguindo sem BIOS (HLE de reserva do PS1).');
         bios = null;
+      }
+    }
+    /* Disco (PSP/PS1/Saturn/PS2): sob demanda por HTTP Range,
+       nunca o arquivo inteiro calado. Formato sem acesso
+       aleatório neste core (CHD, CSO/PBP fora do PSP) é erro
+       declarado com alternativa. Sem worker+SAB (single-thread,
+       iPhone antigo/iOS 15) não há leitura bloqueante: baixar
+       inteiro só com escolha explícita e dentro do teto. */
+    if (window.DiscRange && DiscRange.isDiscSystem(game.system)) {
+      const unsupported =
+        DiscRange.unsupportedFormatReason(game.system, game.rom);
+      if (unsupported) {
+        setStatus('erro: ' + unsupported);
+        els.dropzone.hidden = false;
+        return;
+      }
+      if (state.threadMode !== 'worker') {
+        const sizeText = game.size
+          ? (game.size / 1048576).toFixed(1).replace('.', ',') + ' MiB'
+          : 'tamanho desconhecido';
+        const choice = window.confirm(
+          'Disco sob demanda exige worker+SAB ' +
+          '(crossOriginIsolated), indisponível neste modo ' +
+          'single-thread (ex.: iPhone antigo/iOS 15 sem SAB).\n\n' +
+          'Baixar "' + game.name + '" inteiro (' + sizeText +
+          ') p/ a memória mesmo assim?');
+        if (!choice) {
+          setStatus('cancelado: ' + game.name +
+            ' não foi baixado inteiro (sem worker+SAB p/ sob demanda)');
+          return;
+        }
+        /* Escolha explícita: cai no caminho antigo abaixo,
+           com teto de RAM do aparelho conferido no download. */
+      } else {
+        await openCatalogDiscRange(game, bios);
+        return;
       }
     }
     let rom = game.rom;
@@ -2998,6 +3498,9 @@ function updateOverlay(now) {
         (netplayUi.stats.delayMode === 'auto' ? ' auto' : ' manual') +
         ' · stalls ' + netplayUi.stats.stalls + '\n'
       : '') +
+    (state.discRange && discStats()
+      ? DiscRange.statsLine(discStats()) + ' · cache ' +
+        state.discRange.cacheKind + '\n' : '') +
     thread + ' · ' + WASM_DETECT.label +
     (state.wasmFile ? ' (' + state.wasmFile + ')' : '') +
     ' · áudio ' + state.audioMode +
@@ -3125,11 +3628,19 @@ function toggleRasterAxis() {
       ' [Shift+F9]');
     return;
   }
+  const av = rasterAvailabilityFor(state.system);
+  if (!av.available && state.axes.raster === 'cpu' &&
+      av.code === 'ps1-single') {
+    setStatus(av.reason + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId) +
+      ' [Shift+F9]');
+    return;
+  }
   const r = GR.toggleRaster(state.axes, {
     kind: rasterKindForSystem(state.system),
     system: state.system || null,
-    webgpu: webgpuRasterAvailable(),
-    webgpuReason: webgpuRasterReason()
+    webgpu: webgpuRasterAvailable(state.system),
+    webgpuReason: webgpuRasterReason(state.system)
   });
   if (!r.changed) {
     setStatus(r.notice + ' · apresentação intacta: ' +
@@ -3348,6 +3859,12 @@ function wireUi() {
       return;
     }
     if (e.code === 'F10') { e.preventDefault(); if (!e.repeat) toggleAspect(); return; }
+    if (e.code === 'Escape' && state.discRange &&
+        state.discRange.opening) {
+      e.preventDefault();
+      if (!e.repeat) cancelDiscRange();
+      return;
+    }
     if (e.code === 'F11') { e.preventDefault(); if (!e.repeat) toggleFullscreen(); return; }
     const bit = KEY_BITS[e.code];
     if (bit !== undefined) {

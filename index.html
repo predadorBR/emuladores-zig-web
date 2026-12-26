@@ -42,10 +42,10 @@
   <button id="btn-overlay" type="button"
     title="F8 — cicla o overlay: completo → resumido (só a linha de ms) → oculto (some ms e barra de status; avisos críticos e o overlay de jogadores do netplay permanecem)">F8 · Overlay completo</button>
   <!-- Dois eixos independentes: F9 = raster (CPU wasm ⇄ GPU WebGPU
-       compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos); Shift+F9/seletor = apresentação. Um nunca
+       compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn prontos); Shift+F9/seletor = apresentação. Um nunca
        mexe no outro. -->
   <button id="btn-raster" type="button" aria-pressed="false"
-    title="F9 — alterna SÓ o raster: CPU wasm ⇄ GPU WebGPU (compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos). Não mexe na apresentação">F9 · raster CPU wasm</button>
+    title="F9 — alterna SÓ o raster: CPU wasm ⇄ GPU WebGPU (compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn prontos). Não mexe na apresentação">F9 · raster CPU wasm</button>
   <button id="btn-presenter" type="button"
     title="Shift+F9 — cicla SÓ a apresentação: automática → Canvas2D → WebGL1 → WebGL2 → WebGPU (só os suportados). Não mexe no raster">Shift+F9 · apresentação automática</button>
   <label class="sys-label" for="sel-presenter">Apresentação</label>
@@ -70,7 +70,7 @@
        tipo de contexto): WebGPU → WebGL2 → WebGL1 → Canvas2D.
        Só o caminho ativo fica visível; a seleção automática testa e
        mede todos os suportados, e o Shift+F9 cicla entre eles. O
-       raster GPU (F9, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos) desenha no mesmo canvas WebGPU ou,
+       raster GPU (F9, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn prontos) desenha no mesmo canvas WebGPU ou,
        apresentando fora dele, volta por readback declarado. -->
   <canvas id="canvas-webgpu" hidden aria-label="Apresentação WebGPU"></canvas>
   <canvas id="canvas-webgl2" hidden aria-label="Apresentação WebGL2"></canvas>
@@ -308,7 +308,7 @@
   <h2>Teclas</h2>
   <table class="keys">
     <tr><td>F8</td><td>Overlay: completo → resumido (só a linha de ms) → oculto (some o ms e a barra de status) → completo. Avisos críticos e o overlay de jogadores do netplay permanecem em todos os modos. O botão <em>F8 · Overlay …</em> na barra faz o mesmo e a escolha fica salva no navegador</td></tr>
-    <tr><td>F9</td><td>Raster: CPU wasm ⇄ GPU WebGPU (compute; SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 prontos, próximo PS1). Onde pendente, declara o motivo e não mexe em nada — nem na apresentação</td></tr>
+    <tr><td>F9</td><td>Raster: CPU wasm ⇄ GPU WebGPU (compute; SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn prontos, próximo N64). Onde pendente, declara o motivo e não mexe em nada — nem na apresentação</td></tr>
     <tr><td>Shift+F9</td><td>Apresentação: automática → Canvas2D → WebGL1 → WebGL2 → WebGPU → automática (só os caminhos suportados neste aparelho; não mexe no raster)</td></tr>
     <tr><td>F10</td><td>Original (proporção) ⇄ esticado — sempre nearest, pixel perfeito</td></tr>
     <tr><td>F11</td><td>Tela cheia</td></tr>
@@ -320,6 +320,9 @@
   </table>
   <p class="hint">
     Gamepad: mapeamento padrão (direcional, analógico esquerdo, A/B/X/Y, L/R, Start/Select).
+    Nos arcades (Neo Geo/Capcom/Konami/Galaga/UMK3) as teclas A/X são invertidas
+    (A faz o que X fazia e vice-versa) e os botões A/X do gamepad trocam entre si;
+    consoles e controles de toque ficam como estão.
     No celular/tablet, botão <em>Toque</em> mostra os controles na tela.
     <strong>iPhone 7 Plus / Safari iOS 15:</strong> roda no core wasm base
     (sem SIMD), apresentação WebGL2/WebGL1/Canvas2D automática, BIOS salva
@@ -379,15 +382,19 @@
      escolha automática por capacidade+ms (global PresenterSelection)
      gpu-raster.js: raster GPU WebGPU compute (SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3) + eixos
      F9/Shift+F9 (global GpuRaster), depois do presenter-selection
+     ps1-raster.js: raster GPU do PS1 (primitivas + VRAM persistente,
+     global Ps1Raster), depois do gpu-raster.js
      overlay-mode.js: ciclo F8 completo/resumido/oculto do overlay
      (global OverlayMode), antes do app -->
 <script src="compat.js"></script>
 <script src="bios-server.js"></script>
 <script src="presenter-selection.js"></script>
 <script src="gpu-raster.js"></script>
+<script src="ps1-raster.js"></script>
 <script src="pacing.js"></script>
 <script src="overlay-mode.js"></script>
 <script src="netplay.js"></script>
+<script src="disc-range.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -1,7 +1,10 @@
 /* Emuladores Zig — rasterização GPU de verdade na web
  * (SNES + NES + Mega Drive + Galaga + Neo Geo + Capcom CPS1 +
- * Konami + UMK3;
- * fila abaixo).
+ * Konami + UMK3 + PS1 + Saturn;
+ * fila abaixo). O PS1 (kind=9, VRAM persistente + primitivas
+ * gravadas) mora no módulo próprio ps1-raster.js; aqui ficam
+ * só o kind, a lista de prontos/fila e os eixos F9/Shift+F9
+ * compartilhados.
  *
  * Antes: o F9 só trocava a APRESENTAÇÃO (upload + escala nearest do
  * framebuffer já desenhado pela CPU wasm); o raster era sempre CPU e
@@ -196,23 +199,24 @@
   'use strict';
 
   var KIND = { none: 0, snes: 1, nes: 2, megadrive: 3, galaga: 4,
-               neogeo: 5, capcom: 6, konami: 7, umk3: 8 };
+               neogeo: 5, capcom: 6, konami: 7, umk3: 8, ps1: 9,
+               saturn: 10 };
   var KIND_NAME = { 0: 'nenhum', 1: 'snes', 2: 'nes', 3: 'megadrive',
                     4: 'galaga', 5: 'neogeo', 6: 'capcom',
-                    7: 'konami', 8: 'umk3' };
+                    7: 'konami', 8: 'umk3', 9: 'ps1', 10: 'saturn' };
 
   /* Fila do raster GPU web. Prontos: SNES/NES/Mega Drive/
-   * Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 (todos os arcades).
-   * Pendentes: os consoles PS1/N64/PS2/PSP (GE)/Saturn
+   * Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 (todos os arcades)
+   * + PS1 (módulo ps1-raster.js).
+   * Pendentes: os consoles N64/PS2/PSP (GE)
    * (inventário em web/tests/gpu-raster-proof.md). */
   var RASTER_READY = ['SNES', 'NES', 'Mega Drive', 'Galaga',
-                      'Neo Geo', 'Capcom CPS1', 'Konami', 'UMK3'];
+                      'Neo Geo', 'Capcom CPS1', 'Konami', 'UMK3',
+                      'PS1', 'Saturn'];
   var RASTER_QUEUE = [
-    { id: 'ps1', label: 'PS1' },
     { id: 'n64', label: 'N64' },
     { id: 'ps2', label: 'PS2' },
-    { id: 'psp', label: 'PSP' },
-    { id: 'saturn', label: 'Saturn' }
+    { id: 'psp', label: 'PSP' }
   ];
   function readyText() { return RASTER_READY.join('/'); }
   function queueText() {
@@ -315,6 +319,26 @@
         { name: 'palLog', bytes: 2048 * 2 * 4 }, // log paleta
         { name: 'misc', bytes: 64 * 4 } // frame_w/h, log, cont.
       ]
+    },
+    10: { // Saturn (320/352/640/704 x 224..512; LineJob do
+      // VDP2 serializado por linha + snapshots da linha 0 —
+      // ver SATURN_WGSL; ~1,1 MiB/quadro no SAB)
+      width: 704, maxHeight: 512,
+      buffers: [
+        { name: 'vram', bytes: 512 * 1024 },
+        { name: 'cram', bytes: 4096 },
+        { name: 'lut', bytes: 4096 },
+        { name: 'fb', bytes: 512 * 1024 },
+        { name: 'lines', bytesPerLine: 128 * 4 },
+        { name: 'misc', bytes: 64 * 4 }
+      ]
+    },
+    9: { // PS1 (256..640 x 240/480; primitivas gravadas +
+      // VRAM persistente — módulo ps1-raster.js, estado
+      // VARIÁVEL por quadro fora do SAB, fila postMessage
+      // ordenada com ack; readStateFromWasm/packState daqui
+      // não se aplicam, worker usa Ps1Raster.readStateFromWasm)
+      width: 640, maxHeight: 480, buffers: [], variable: true
     }
   };
 
@@ -339,6 +363,7 @@
     if (!ex || typeof ex.emu_gpu_raster_kind !== 'function') return null;
     var kind = ex.emu_gpu_raster_kind() | 0;
     if (!supportsKind(kind)) return null;
+    if (STATE_LAYOUT[kind].variable) return null; // PS1: ps1-raster.js
     var width = ex.emu_gpu_raster_width() | 0;
     var height = ex.emu_gpu_raster_height() | 0;
     var count = ex.emu_gpu_raster_buffer_count() | 0;
@@ -1823,7 +1848,10 @@ fn finishNeoEntry(idx: i32) {
 // p/ sh_fix empacotado 2 por palavra (0=transparente, senão
 // índice paleta+1). Mesmo mapeamento do loop original.
 fn decodeFixTile(y: u32, tx: u32) {
-  let tyy = y >> 3u;
+  // Fileiras visíveis 2..29 das 32 (scanline ativa 16..239;
+  // lspc.zig fix_first_row). Sem o +2 o HUD cai 16 px e sobra
+  // tarja vazia no topo da partida do Metal Slug.
+  let tyy = (y >> 3u) + 2u;
   let entry = vramAt(0x7000u + tyy + (tx << 5u));
   let base = (entry & 0x0FFFu) << 5u;
   let pal_base = (entry >> 8u) & 0xF0u;
@@ -3125,6 +3153,760 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
    * textura + blit texel-exato (mesmo padrão do apresentador
    * WebGPU do app.js; aqui a fonte é o fb do raster, sem upload
    * de framebuffer da CPU). */
+  /* Saturn (kind=10): VDP2 (NBG0-3 + RBG0 rotação) + sprite
+   * do FB do VDP1, port 1:1 do runBand/sample* de
+   * src/systems/saturn/vdp2.zig sobre o LineJob serializado
+   * por linha (packLineJob, 128 u32/linha) + snapshots de
+   * VRAM/CRAM/LUT de paleta/FB fotografados na linha 0 pelo
+   * core. Nativo/Android não têm raster VDP1/VDP2 na GPU (só
+   * upload+present do fb CPU) — o desenho aqui é do estado,
+   * como o SNES; o FB do VDP1 sobe pronto porque quem desenha
+   * os sprites é o VDP1 emulado (lista de comandos), e a
+   * composição/prioridade/cálculo de cor é deste shader.
+   * Limite declarado: escrita em VRAM/CRAM/FB no meio do
+   * quadro ativo vale no quadro seguinte (snapshot linha 0);
+   * registradores por linha valem na hora via LineJob. */
+  var SATURN_WGSL = /* wgsl */`
+struct Params { width: u32, height: u32, words: u32, fbLen: u32 };
+@group(0) @binding(0) var<storage, read> vram: array<u32>;
+@group(0) @binding(1) var<storage, read> cram: array<u32>;
+@group(0) @binding(2) var<storage, read> lut: array<u32>;
+@group(0) @binding(3) var<storage, read> sprFb: array<u32>;
+@group(0) @binding(4) var<storage, read> lines: array<u32>;
+@group(0) @binding(5) var<storage, read_write> outFb: array<u32>;
+@group(0) @binding(6) var<uniform> params: Params;
+
+fn vram8(a: u32) -> u32 {
+  let addr = a & 0x7FFFFu;
+  return (vram[addr >> 2u] >> ((addr & 3u) * 8u)) & 0xFFu;
+}
+fn vram16(a: u32) -> u32 {
+  let addr = a & 0x7FFFEu;
+  return (vram8(addr) << 8u) | vram8(addr + 1u);
+}
+fn vram32(a: u32) -> u32 {
+  return (vram16(a) << 16u) | vram16(a + 2u);
+}
+fn cram16(a: u32) -> u32 {
+  let addr = a & 0xFFEu;
+  let w = cram[addr >> 2u];
+  let lo = (w >> ((addr & 3u) * 8u)) & 0xFFu;
+  let hi = (w >> (((addr + 1u) & 3u) * 8u)) & 0xFFu;
+  return (lo << 8u) | hi;
+}
+fn paletteColor(i: u32) -> u32 {
+  let idx = i & 0x7FFu;
+  return (lut[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+}
+fn fb8(a: u32) -> u32 {
+  return (sprFb[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu;
+}
+fn fb16(a: u32) -> u32 {
+  return (fb8(a) << 8u) | fb8(a + 1u);
+}
+
+struct Cfg {
+  enabled: bool, transparent: bool, char16: bool, depth: u32,
+  bitmap: bool, bitmapSize: u32, bitmapPalette: u32,
+  planeSize: u32, mapOffset: u32, pn1: bool, pnCnsm: bool,
+  isRbg: bool, screenOver: u32, priority: u32, ccRatio: u32,
+  ccEnable: bool, pnCharSupp: u32, pnPalSupp: u32,
+  craOffset: u32, nameMask: u32, charMask: u32,
+  mapRegs: vec4<u32>, scrollX: i32, scrollY: i32,
+  zoomX: u32, zoomY: u32, wrapX: u32, wrapY: u32,
+};
+fn loadCfg(base: u32, idx: u32) -> Cfg {
+  let o = base + 16u + idx * 8u;
+  let w0 = lines[o]; let w1 = lines[o + 1u]; let w2 = lines[o + 2u];
+  var c: Cfg;
+  c.enabled = (w0 & 1u) != 0u;
+  c.transparent = (w0 & 2u) != 0u;
+  c.char16 = (w0 & 4u) != 0u;
+  c.depth = (w0 >> 3u) & 7u;
+  c.bitmap = (w0 & 64u) != 0u;
+  c.bitmapSize = (w0 >> 7u) & 3u;
+  c.bitmapPalette = (w0 >> 9u) & 7u;
+  c.planeSize = (w0 >> 12u) & 3u;
+  c.mapOffset = (w0 >> 14u) & 3u;
+  c.pn1 = (w0 & 0x10000u) != 0u;
+  c.pnCnsm = (w0 & 0x20000u) != 0u;
+  c.isRbg = (w0 & 0x40000u) != 0u;
+  c.screenOver = (w0 >> 19u) & 3u;
+  c.priority = (w0 >> 21u) & 7u;
+  c.ccRatio = (w0 >> 24u) & 31u;
+  c.ccEnable = (w0 & 0x20000000u) != 0u;
+  c.pnCharSupp = w1 & 31u;
+  c.pnPalSupp = (w1 >> 5u) & 7u;
+  c.craOffset = (w1 >> 8u) & 7u;
+  c.nameMask = (w1 >> 11u) & 0xFFu;
+  c.charMask = (w1 >> 19u) & 0xFFu;
+  c.mapRegs = vec4<u32>(w2 & 63u, (w2 >> 6u) & 63u,
+                        (w2 >> 12u) & 63u, (w2 >> 18u) & 63u);
+  c.scrollX = bitcast<i32>(lines[o + 3u]);
+  c.scrollY = bitcast<i32>(lines[o + 4u]);
+  c.zoomX = lines[o + 5u];
+  c.zoomY = lines[o + 6u];
+  c.wrapX = lines[o + 7u] & 0xFFFFu;
+  c.wrapY = lines[o + 7u] >> 16u;
+  return c;
+}
+fn pageTiles(c: Cfg) -> u32 { return select(64u, 32u, c.char16); }
+fn pageBytes(c: Cfg) -> u32 {
+  let entry = select(4u, 2u, c.pn1);
+  return pageTiles(c) * pageTiles(c) * entry;
+}
+fn planeBytes(c: Cfg) -> u32 {
+  let px = select(1u, 2u, (c.planeSize & 1u) != 0u);
+  let py = select(1u, 2u, (c.planeSize & 2u) != 0u);
+  return pageBytes(c) * px * py;
+}
+fn upperMask(c: Cfg) -> u32 {
+  var shift = 0u;
+  if (!c.pn1) { shift |= 1u; }
+  if (!c.char16) { shift |= 2u; }
+  return 0x1FFu >> shift;
+}
+fn planeShift(c: Cfg) -> u32 {
+  if (c.planeSize == 0u) { return 0u; }
+  if (c.planeSize == 1u) { return 1u; }
+  return 2u;
+}
+fn unitsPerCell(c: Cfg) -> u32 {
+  var t = array<u32, 8>(1u, 2u, 4u, 4u, 8u, 0u, 0u, 0u);
+  return t[c.depth & 7u];
+}
+
+struct Pixel {
+  color: u32, priority: u32, layer: u32, valid: bool,
+  ccRatio: u32, ccEnable: bool,
+};
+fn noPixel() -> Pixel {
+  return Pixel(0u, 0u, 6u, false, 0u, false);
+}
+fn rgb888to555(r: u32, g: u32, b: u32) -> u32 {
+  return 0x8000u | ((r >> 3u) << 10u) | ((g >> 3u) << 5u) | (b >> 3u);
+}
+
+fn sampleChar(c: Cfg, charNum: u32, palette: u32,
+              inX: u32, inY: u32) -> Pixel {
+  let subCell = (inY >> 3u) * 2u + (inX >> 3u);
+  let cellX = inX & 7u;
+  let cellY = inY & 7u;
+  let charBase = ((charNum + subCell * unitsPerCell(c)) * 32u) & 0x7FFFFu;
+  let bankBit = 1u << ((charBase >> 17u) & 3u);
+  if ((c.charMask & bankBit) == 0u) {
+    if (!c.transparent) { return noPixel(); }
+    return Pixel(paletteColor(c.craOffset << 8u), c.priority,
+                 0u, true, c.ccRatio, c.ccEnable);
+  }
+  let pixelOff = cellY * 8u + cellX;
+  let cra = c.craOffset << 8u;
+  var color = 0u;
+  if (c.depth == 4u) {
+    let entry = vram32(charBase + pixelOff * 4u);
+    if (!c.transparent && (entry & 0x80000000u) == 0u) {
+      return noPixel();
+    }
+    color = rgb888to555(entry & 0xFFu, (entry >> 8u) & 0xFFu,
+                        (entry >> 16u) & 0xFFu);
+  } else if (c.depth == 3u) {
+    let entry = vram16(charBase + pixelOff * 2u);
+    if (!c.transparent && (entry & 0x8000u) == 0u) {
+      return noPixel();
+    }
+    color = entry | 0x8000u;
+  } else if (c.depth == 2u) {
+    let code = vram16(charBase + pixelOff * 2u) & 0x7FFu;
+    if (!c.transparent && code == 0u) { return noPixel(); }
+    color = paletteColor(cra + code);
+  } else if (c.depth == 1u) {
+    let code = vram8(charBase + pixelOff);
+    if (!c.transparent && code == 0u) { return noPixel(); }
+    color = paletteColor(cra | ((palette & 0x70u) << 4u) | code);
+  } else {
+    let packed = vram8(charBase + cellY * 4u + (cellX >> 1u));
+    var code = packed & 0xFu;
+    if ((cellX & 1u) == 0u) { code = packed >> 4u; }
+    if (!c.transparent && code == 0u) { return noPixel(); }
+    color = paletteColor(cra | (palette << 4u) | code);
+  }
+  return Pixel(color, c.priority, 0u, true, c.ccRatio, c.ccEnable);
+}
+
+fn sampleBitmap(c: Cfg, px: i32, py: i32, bw: i32) -> Pixel {
+  let base = c.mapOffset * 0x20000u;
+  let pixelIndex = u32(py * bw + px);
+  var craPal = c.bitmapPalette;
+  if (c.isRbg) { craPal = 0u; }
+  let cra = (c.craOffset + craPal) << 8u;
+  var color = 0u;
+  if (c.depth == 4u) {
+    let entry = vram32(base + pixelIndex * 4u);
+    if (!c.transparent && (entry & 0x80000000u) == 0u) {
+      return noPixel();
+    }
+    color = rgb888to555(entry & 0xFFu, (entry >> 8u) & 0xFFu,
+                        (entry >> 16u) & 0xFFu);
+  } else if (c.depth == 3u) {
+    let entry = vram16(base + pixelIndex * 2u);
+    if (!c.transparent && (entry & 0x8000u) == 0u) {
+      return noPixel();
+    }
+    color = entry | 0x8000u;
+  } else if (c.depth == 1u) {
+    let code = vram8(base + pixelIndex);
+    if (!c.transparent && code == 0u) { return noPixel(); }
+    color = paletteColor(cra | code);
+  } else {
+    if (c.depth == 2u && !c.isRbg) { return noPixel(); }
+    let packed = vram8(base + (pixelIndex >> 1u));
+    var code = packed & 0xFu;
+    if ((pixelIndex & 1u) == 0u) { code = packed >> 4u; }
+    if (!c.transparent && code == 0u) { return noPixel(); }
+    color = paletteColor(cra | code);
+  }
+  return Pixel(color, c.priority, 0u, true, c.ccRatio, c.ccEnable);
+}
+
+struct Pattern {
+  charNum: u32, palette: u32, flipH: bool, flipV: bool,
+};
+fn decodePattern(c: Cfg, patternAddr: u32) -> Pattern {
+  var p = Pattern(0u, 0u, false, false);
+  if (!c.pn1) {
+    let data = vram32(patternAddr);
+    p.charNum = data & 0x7FFFu;
+    p.palette = (data >> 16u) & 0x7Fu;
+    p.flipH = (data & 0x40000000u) != 0u;
+    p.flipV = (data & 0x80000000u) != 0u;
+  } else {
+    let w = vram16(patternAddr);
+    let spcn = c.pnCharSupp;
+    if (c.pnCnsm) {
+      if (!c.char16) {
+        p.charNum = (w & 0xFFFu) + ((spcn & 0x1Cu) << 10u);
+      } else {
+        p.charNum = ((w & 0xFFFu) << 2u) + (spcn & 3u) +
+                    ((spcn & 0x10u) << 10u);
+      }
+    } else {
+      if (!c.char16) {
+        p.charNum = (w & 0x3FFu) + (spcn << 10u);
+      } else {
+        p.charNum = ((w & 0x3FFu) << 2u) + (spcn & 3u) +
+                    ((spcn & 0x1Cu) << 10u);
+      }
+      p.flipH = (w & 0x400u) != 0u;
+      p.flipV = (w & 0x800u) != 0u;
+    }
+    if (c.depth == 1u) {
+      p.palette = ((w >> 12u) & 7u) << 4u;
+    } else if (c.depth == 0u) {
+      p.palette = ((w >> 12u) & 0xFu) + (c.pnPalSupp << 4u);
+    } else {
+      p.palette = (w >> 12u) & 7u;
+    }
+  }
+  return p;
+}
+
+fn sampleBgAt(c: Cfg, pxIn: i32, pyIn: i32) -> Pixel {
+  if (c.bitmap) {
+    var bw = 512;
+    if (c.bitmapSize >= 2u) { bw = 1024; }
+    var bh = 256;
+    if ((c.bitmapSize & 1u) != 0u) { bh = 512; }
+    if (c.isRbg && c.screenOver >= 2u &&
+        (pxIn < 0 || pyIn < 0 || pxIn >= 512 || pyIn >= bh)) {
+      return noPixel();
+    }
+    return sampleBitmap(c, ((pxIn % bw) + bw) % bw,
+                        ((pyIn % bh) + bh) % bh, bw);
+  }
+  if (c.depth > 4u) { return noPixel(); }
+  let sourceX = bitcast<u32>(pxIn) & c.wrapX;
+  let sourceY = bitcast<u32>(pyIn) & c.wrapY;
+  var cellShift = 3u;
+  if (c.char16) { cellShift = 4u; }
+  let cellMask = (1u << cellShift) - 1u;
+  let tileX = sourceX >> cellShift;
+  let tileY = sourceY >> cellShift;
+  var inX = sourceX & cellMask;
+  var inY = sourceY & cellMask;
+  var ps = 6u;
+  if (c.char16) { ps = 5u; }
+  var page = 0u;
+  var plane = 0u;
+  if ((c.planeSize & 1u) != 0u) {
+    page = (tileX >> ps) & 1u;
+    plane = (tileX >> (ps + 1u)) & 1u;
+  } else {
+    plane = (tileX >> ps) & 1u;
+  }
+  if ((c.planeSize & 2u) != 0u) {
+    page |= (tileY >> (ps - 1u)) & 2u;
+    plane |= (tileY >> ps) & 2u;
+  } else {
+    plane |= (tileY >> (ps - 1u)) & 2u;
+  }
+  let xOff = tileX & (pageTiles(c) - 1u);
+  let yOff = tileY & (pageTiles(c) - 1u);
+  let planeNumber = (c.mapOffset << 6u) | c.mapRegs[plane];
+  let planeBase = (((planeNumber & upperMask(c)) >> planeShift(c)) *
+                    planeBytes(c)) & 0x7FFFFu;
+  let entryBytes = select(4u, 2u, c.pn1);
+  let patternAddr = (planeBase + page * pageBytes(c) +
+    (yOff * pageTiles(c) + xOff) * entryBytes) & 0x7FFFFu;
+  let nameBankBit = 1u << ((patternAddr >> 17u) & 3u);
+  if ((c.nameMask & nameBankBit) == 0u) {
+    if (!c.transparent) { return noPixel(); }
+    return Pixel(paletteColor(c.craOffset << 8u), c.priority,
+                 0u, true, c.ccRatio, c.ccEnable);
+  }
+  let pat = decodePattern(c, patternAddr);
+  if (pat.flipH) { inX = cellMask - inX; }
+  if (pat.flipV) { inY = cellMask - inY; }
+  return sampleChar(c, pat.charNum, pat.palette, inX, inY);
+}
+
+fn sampleBg(c: Cfg, x: u32, y: u32) -> Pixel {
+  if (!c.enabled || c.priority == 0u || c.depth > 4u) {
+    return noPixel();
+  }
+  let bgX = c.scrollX + i32(x) * i32(c.zoomX);
+  let bgY = c.scrollY + i32(y) * i32(c.zoomY);
+  return sampleBgAt(c, bgX >> 16u, bgY >> 16u);
+}
+
+/* rotMul do Zig: trunc((i64)a*b >> 16), sem i64 no WGSL. */
+fn rotMul(a: i32, b: i32) -> i32 {
+  var ua = bitcast<u32>(a);
+  if (a < 0) { ua = 0u - ua; }
+  var ub = bitcast<u32>(b);
+  if (b < 0) { ub = 0u - ub; }
+  let al = ua & 0xFFFFu; let ah = ua >> 16u;
+  let bl = ub & 0xFFFFu; let bh = ub >> 16u;
+  let p0 = al * bl; let p1 = al * bh;
+  let p2 = ah * bl; let p3 = ah * bh;
+  let t = (p0 >> 16u) + (p1 & 0xFFFFu) + (p2 & 0xFFFFu);
+  var lo = (p0 & 0xFFFFu) | ((t & 0xFFFFu) << 16u);
+  var hi = p3 + (p1 >> 16u) + (p2 >> 16u) + (t >> 16u);
+  if ((a < 0) != (b < 0)) {
+    hi = 0u - hi - select(0u, 1u, lo != 0u);
+    lo = 0u - lo;
+  }
+  return bitcast<i32>((lo >> 16u) | (hi << 16u));
+}
+
+struct Coeff {
+  enabled: bool, oneWord: bool, mode: u32, inCram: bool,
+  perDot: bool, bankGranted: u32, base: u32,
+  dkast: i32, dkax: i32,
+};
+fn loadCoeff(base: u32, param: u32) -> Coeff {
+  let o = base + 72u + param * 4u;
+  let w = lines[o];
+  return Coeff((w & 1u) != 0u, (w & 2u) != 0u, (w >> 2u) & 3u,
+               (w & 16u) != 0u, (w & 32u) != 0u, (w >> 6u) & 15u,
+               lines[o + 1u], bitcast<i32>(lines[o + 2u]),
+               bitcast<i32>(lines[o + 3u]));
+}
+fn coeffReadRaw(ct: Coeff, x: u32, y: u32) -> u32 {
+  if (!ct.enabled) { return 0u; }
+  var acc = ct.base + bitcast<u32>(ct.dkast * i32(y));
+  if (ct.perDot) { acc += bitcast<u32>(ct.dkax * i32(x)); }
+  var index = acc >> 10u;
+  if (!ct.oneWord) { index <<= 1u; }
+  if (ct.inCram) {
+    index &= 0x3FFu;
+    let word = cram16(0x800u + index * 2u);
+    if (ct.oneWord) {
+      var value = (word & 0x7FFFu) << 6u;
+      if ((value & 0x100000u) != 0u) { value |= 0xFFE00000u; }
+      return (value & 0xFFFFFFu) | ((word & 0x8000u) << 16u);
+    }
+    let low = cram16(0x800u + ((index + 1u) & 0x3FFu) * 2u);
+    return (word << 16u) | low;
+  }
+  index &= 0x3FFFFu;
+  if (ct.perDot &&
+      ((ct.bankGranted >> ((index >> 16u) & 3u)) & 1u) == 0u) {
+    return 0u;
+  }
+  if (ct.oneWord) {
+    let word = vram16(index * 2u);
+    var value = (word & 0x7FFFu) << 6u;
+    if ((value & 0x100000u) != 0u) { value |= 0xFFE00000u; }
+    return (value & 0xFFFFFFu) | ((word & 0x8000u) << 16u);
+  }
+  return (vram16(index * 2u) << 16u) | vram16((index + 1u) * 2u);
+}
+
+struct Window { x0: u32, x1: u32, y0: u32, y1: u32,
+                lineEnabled: bool, lineAddr: u32, xShift: u32 };
+fn loadWindow(base: u32, idx: u32) -> Window {
+  let o = base + 98u + idx * 6u;
+  let f = lines[o + 5u];
+  return Window(lines[o], lines[o + 1u], lines[o + 2u],
+                lines[o + 3u], (f & 1u) != 0u, lines[o + 4u],
+                (f >> 1u) & 1u);
+}
+fn inWindow(win: Window, x: u32, y: u32) -> bool {
+  if (y < win.y0 || y > win.y1) { return false; }
+  var x0 = win.x0;
+  var x1 = win.x1;
+  if (win.lineEnabled) {
+    let line = vram32(win.lineAddr + y * 4u);
+    x0 = ((line >> 16u) & 0x3FFu) >> win.xShift;
+    x1 = (line & 0x3FFu) >> win.xShift;
+  }
+  return x >= x0 && x <= x1;
+}
+fn windowAllows(bits: u32, w0: Window, w1: Window,
+                x: u32, y: u32) -> bool {
+  let w0en = (bits & 2u) != 0u;
+  let w1en = (bits & 8u) != 0u;
+  if (!w0en && !w1en) { return true; }
+  let orLogic = (bits & 0x80u) != 0u;
+  var passOk = !orLogic;
+  if (w0en) {
+    let inside = inWindow(w0, x, y);
+    var term = !inside;
+    if ((bits & 1u) != 0u) { term = inside; }
+    if (orLogic) { passOk = passOk || term; } else { passOk = passOk && term; }
+  }
+  if (w1en) {
+    let inside = inWindow(w1, x, y);
+    var term = !inside;
+    if ((bits & 4u) != 0u) { term = inside; }
+    if (orLogic) { passOk = passOk || term; } else { passOk = passOk && term; }
+  }
+  return passOk;
+}
+fn rotationParameterB(w0: Window, w1: Window, x: u32, y: u32,
+                      controlIn: u32) -> bool {
+  let control = controlIn & 0x8Fu;
+  let logicAnd = (control & 0x80u) != 0u;
+  var result = logicAnd;
+  for (var w = 0u; w < 2u; w++) {
+    var enableBit = 8u;
+    var areaBit = 4u;
+    var win = w1;
+    if (w == 0u) { enableBit = 2u; areaBit = 1u; win = w0; }
+    var term = logicAnd;
+    if ((control & enableBit) != 0u) {
+      term = inWindow(win, x, y) != ((control & areaBit) != 0u);
+    }
+    if (logicAnd) { result = result && term; }
+    else { result = result || term; }
+  }
+  return result;
+}
+
+fn sampleRbgTile(base: u32, param: u32, c: Cfg,
+                 planeX: i32, planeY: i32) -> Pixel {
+  var cellPixels = 8u;
+  if (c.char16) { cellPixels = 16u; }
+  let pt = pageTiles(c);
+  let entryBytes = select(4u, 2u, c.pn1);
+  let pagesX = select(1u, 2u, (c.planeSize & 1u) != 0u);
+  let pagesY = select(1u, 2u, (c.planeSize & 2u) != 0u);
+  let pagePixels = pt * cellPixels;
+  let planeW = pagesX * pagePixels;
+  let planeH = pagesY * pagePixels;
+  var fieldW = 4u * planeW;
+  var fieldH = 4u * planeH;
+  if (c.screenOver == 3u) { fieldW = pagePixels; fieldH = pagePixels; }
+  var mappedX = 0u;
+  var mappedY = 0u;
+  if (c.screenOver >= 2u) {
+    if (planeX < 0 || planeY < 0 ||
+        planeX >= i32(fieldW) || planeY >= i32(fieldH)) {
+      return noPixel();
+    }
+    mappedX = u32(planeX);
+    mappedY = u32(planeY);
+  } else {
+    mappedX = u32(((planeX % i32(fieldW)) + i32(fieldW)) % i32(fieldW));
+    mappedY = u32(((planeY % i32(fieldH)) + i32(fieldH)) % i32(fieldH));
+  }
+  let planeIndex = (mappedY / planeH) * 4u + (mappedX / planeW);
+  let localX = mappedX % planeW;
+  let localY = mappedY % planeH;
+  let tileX = localX / cellPixels;
+  let tileY = localY / cellPixels;
+  var inX = localX % cellPixels;
+  var inY = localY % cellPixels;
+  let page = (tileX / pt) + (tileY / pt) * pagesX;
+  let pnWord = lines[base + 64u + param * 4u + planeIndex / 4u];
+  let planeNumber = (pnWord >> ((planeIndex % 4u) * 8u)) & 0xFFu;
+  let planeBase = (((planeNumber & upperMask(c)) >> planeShift(c)) *
+                    planeBytes(c)) & 0x7FFFFu;
+  let patternAddr = (planeBase + page * pageBytes(c) +
+    ((tileY % pt) * pt + (tileX % pt)) * entryBytes) & 0x7FFFFu;
+  let pat = decodePattern(c, patternAddr);
+  if (pat.flipH) { inX = cellPixels - 1u - inX; }
+  if (pat.flipV) { inY = cellPixels - 1u - inY; }
+  var pix = sampleChar(c, pat.charNum, pat.palette, inX, inY);
+  if (!pix.valid) { return pix; }
+  pix.priority = c.priority;
+  pix.layer = 4u;
+  pix.ccRatio = c.ccRatio;
+  pix.ccEnable = c.ccEnable;
+  return pix;
+}
+
+fn sampleRotation(base: u32, w0: Window, w1: Window, xIn: u32) -> Pixel {
+  let cfg0 = loadCfg(base, 4u);
+  if (!cfg0.enabled || cfg0.priority == 0u || cfg0.depth > 4u) {
+    return noPixel();
+  }
+  let flags = lines[base + 1u];
+  let doubleDensity = (flags & 4u) != 0u;
+  let rotWord = lines[base + 92u];
+  let rpmd = rotWord & 3u;
+  let mosaic = (rotWord & 4u) != 0u;
+  let mosaicW = (rotWord >> 8u) & 0xFFu;
+  let mosaicH = (rotWord >> 16u) & 0xFFu;
+  var x = xIn;
+  var y = lines[base + 93u];
+  if (mosaic) {
+    x -= x % mosaicW;
+    y -= y % mosaicH;
+  }
+  var param = 0u;
+  if (rpmd == 1u) { param = 1u; }
+  if (rpmd == 2u) {
+    if ((coeffReadRaw(loadCoeff(base, 0u), x, y) &
+         0x80000000u) != 0u) { param = 1u; }
+  } else if (rpmd == 3u) {
+    var wy = y;
+    if (doubleDensity) { wy = y >> 1u; }
+    if (rotationParameterB(w0, w1, x, wy, lines[base + 5u])) {
+      param = 1u;
+    }
+  }
+  let c = loadCfg(base, 4u + param);
+  var kx = bitcast<i32>(lines[base + 94u + param * 2u]);
+  var ky = bitcast<i32>(lines[base + 95u + param * 2u]);
+  let ao = base + 80u + param * 6u;
+  let dx = bitcast<i32>(lines[ao]);
+  let dy = bitcast<i32>(lines[ao + 1u]);
+  var xp = bitcast<i32>(lines[ao + 2u]);
+  let yp = bitcast<i32>(lines[ao + 3u]);
+  let xsp = bitcast<i32>(lines[ao + 4u]);
+  let ysp = bitcast<i32>(lines[ao + 5u]);
+  let ct = loadCoeff(base, param);
+  if (ct.enabled) {
+    let raw = coeffReadRaw(ct, x, y);
+    if ((raw & 0x80000000u) != 0u) { return noPixel(); }
+    var value = bitcast<i32>(raw & 0xFFFFFFu);
+    if ((value & 0x800000) != 0) {
+      value |= bitcast<i32>(0xFF000000u);
+    }
+    if (ct.mode == 0u) { kx = value; ky = value; }
+    else if (ct.mode == 1u) { kx = value; }
+    else if (ct.mode == 2u) { ky = value; }
+    else { xp = value << 8u; }
+  }
+  let sx = i32(x);
+  let planeX = (rotMul(kx, xsp) + xp +
+                sx * rotMul(kx, dx)) >> 16u;
+  let planeY = (rotMul(ky, ysp) + yp +
+                sx * rotMul(ky, dy)) >> 16u;
+  if (c.bitmap) {
+    var pix = sampleBgAt(c, planeX, planeY);
+    if (pix.valid) { pix.layer = 4u; }
+    return pix;
+  }
+  return sampleRbgTile(base, param, c, planeX, planeY);
+}
+
+fn sampleSprite(base: u32, fbPixel: u32) -> Pixel {
+  if (fbPixel == 0u) { return noPixel(); }
+  let w = lines[base + 12u];
+  let spriteType = w & 15u;
+  let mixed = (w & 16u) != 0u;
+  let shift = (w >> 5u) & 31u;
+  let prioMask = (w >> 10u) & 7u;
+  let colorMask = (w >> 13u) & 0x7FFu;
+  let cramOffset = lines[base + 13u];
+  let prios = lines[base + 14u];
+  if (mixed && (fbPixel & 0x8000u) != 0u) {
+    let pri = prios & 7u;
+    if (pri == 0u) { return noPixel(); }
+    return Pixel(fbPixel, pri, 5u, true, 0u, false);
+  }
+  var pix = fbPixel;
+  if ((spriteType & 8u) != 0u) {
+    pix &= 0xFFu;
+    if (pix == 0u) { return noPixel(); }
+  }
+  let pidx = (pix >> shift) & prioMask;
+  let pri = (prios >> (pidx * 3u)) & 7u;
+  let code = pix & colorMask;
+  if (code == 0u || pri == 0u) { return noPixel(); }
+  return Pixel(paletteColor(cramOffset + code), pri, 5u,
+               true, 0u, false);
+}
+
+fn mixRgb(top: u32, bottom: u32, ratio: u32) -> u32 {
+  let t = 31u - ratio;
+  let r = (((top >> 10u) & 31u) * t +
+           ((bottom >> 10u) & 31u) * ratio) / 31u;
+  let g = (((top >> 5u) & 31u) * t +
+           ((bottom >> 5u) & 31u) * ratio) / 31u;
+  let b = ((top & 31u) * t + (bottom & 31u) * ratio) / 31u;
+  return 0x8000u | (r << 10u) | (g << 5u) | b;
+}
+fn rgb555ToRgba(v: u32) -> u32 {
+  var r = (v & 31u) << 3u;
+  var g = ((v >> 5u) & 31u) << 3u;
+  var b = ((v >> 10u) & 31u) << 3u;
+  r |= r >> 5u; g |= g >> 5u; b |= b >> 5u;
+  return r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}
+fn rankOf(layer: u32) -> u32 {
+  if (layer == 5u) { return 0u; }
+  if (layer <= 3u) { return layer + 1u; }
+  if (layer == 4u) { return 5u; }
+  return 6u;
+}
+
+@compute @workgroup_size(64, 4)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let x = gid.x;
+  let y = gid.y;
+  if (x >= params.width || y >= params.height) { return; }
+  let base = y * params.words;
+  let flags = lines[base + 1u];
+  if ((flags & 1u) != 0u) {
+    outFb[y * params.width + x] = 0xFF000000u;
+    return;
+  }
+  let w0 = loadWindow(base, 0u);
+  let w1 = loadWindow(base, 1u);
+  let orderWord = lines[base + 2u];
+  let back = orderWord & 0xFFFFu;
+  let orderCount = (orderWord >> 16u) & 0xFFu;
+  let orderBits = orderWord >> 24u;
+  var best = Pixel(back, 0u, 6u, true, 0u, false);
+  var second = noPixel();
+  for (var oi = 0u; oi < orderCount; oi++) {
+    let i = (orderBits >> (oi * 2u)) & 3u;
+    let c = loadCfg(base, i);
+    if (best.layer != 6u && !best.ccEnable &&
+        c.priority < best.priority) { break; }
+    if (best.layer != 6u && best.ccEnable && second.valid &&
+        c.priority < second.priority) { break; }
+    let winBits = (lines[base + 3u] >> (i * 8u)) & 0xFFu;
+    if ((winBits & 0x0Au) != 0u &&
+        !windowAllows(winBits, w0, w1, x, y)) { continue; }
+    var cand = sampleBg(c, x, y);
+    if (!cand.valid) { continue; }
+    cand.layer = i;
+    if (cand.priority > best.priority ||
+        (cand.priority == best.priority &&
+         rankOf(cand.layer) < rankOf(best.layer))) {
+      second = best;
+      best = cand;
+    } else if (cand.priority > second.priority ||
+        (cand.priority == second.priority && second.valid &&
+         rankOf(cand.layer) < rankOf(second.layer))) {
+      second = cand;
+    }
+  }
+  let rbgCfg = loadCfg(base, 4u);
+  let rbgWinBits = lines[base + 4u] & 0xFFu;
+  if (rbgCfg.enabled && rbgCfg.priority != 0u &&
+      (rbgCfg.priority > best.priority ||
+       (best.ccEnable && rbgCfg.priority > second.priority)) &&
+      windowAllows(rbgWinBits, w0, w1, x, y)) {
+    var cand = sampleRotation(base, w0, w1, x);
+    if (cand.valid) {
+      cand.layer = 4u;
+      if (cand.priority > best.priority ||
+          (cand.priority == best.priority &&
+           rankOf(cand.layer) < rankOf(best.layer))) {
+        second = best;
+        best = cand;
+      } else if (cand.priority > second.priority ||
+          (cand.priority == second.priority && second.valid &&
+           rankOf(cand.layer) < rankOf(second.layer))) {
+        second = cand;
+      }
+    }
+  }
+  if ((flags & 32u) != 0u) {
+    let maxPri = (lines[base + 12u] >> 24u) & 7u;
+    if (maxPri >= best.priority ||
+        (best.ccEnable && maxPri > second.priority)) {
+      let hiRes = (flags & 2u) != 0u;
+      let doubleDensity = (flags & 4u) != 0u;
+      let sprite8 = (flags & 8u) != 0u;
+      let weave = (flags & 16u) != 0u;
+      var fx = x;
+      if (hiRes && !sprite8) { fx = x / 2u; }
+      var fy = y;
+      if (doubleDensity && !weave) { fy = y / 2u; }
+      var maxFx = 512u;
+      if (sprite8) { maxFx = 1024u; }
+      var maxFy = 256u;
+      if (weave) { maxFy = 512u; }
+      if (fx < maxFx && fy < maxFy) {
+        var v = 0u;
+        if (sprite8) {
+          v = 0xFF00u | fb8(fy * 1024u + fx);
+        } else {
+          v = fb16((fy * 512u + fx) * 2u);
+        }
+        if (v != 0u) {
+          let cand = sampleSprite(base, v);
+          if (cand.valid) {
+            if (cand.priority > best.priority ||
+                (cand.priority == best.priority &&
+                 rankOf(cand.layer) < rankOf(best.layer))) {
+              second = best;
+              best = cand;
+            } else if (cand.priority > second.priority ||
+                (cand.priority == second.priority &&
+                 second.valid &&
+                 rankOf(cand.layer) < rankOf(second.layer))) {
+              second = cand;
+            }
+          }
+        }
+      }
+    }
+  }
+  var color = best.color;
+  if (best.ccEnable && second.valid && best.layer != 6u) {
+    color = mixRgb(best.color, second.color, best.ccRatio);
+  }
+  var rgba = rgb555ToRgba(color);
+  var screenBit = 5u;
+  if (best.layer <= 3u) { screenBit = best.layer; }
+  else if (best.layer == 4u) { screenBit = 4u; }
+  else if (best.layer == 5u) { screenBit = 6u; }
+  let clofEnable = (lines[base + 4u] >> 8u) & 0x7Fu;
+  let clofSelect = (lines[base + 4u] >> 16u) & 0x7Fu;
+  if ((clofEnable & (1u << screenBit)) != 0u) {
+    var clofSet = 0u;
+    if ((clofSelect & (1u << screenBit)) != 0u) { clofSet = 1u; }
+    let r = clamp(i32(rgba & 0xFFu) +
+      bitcast<i32>(lines[base + 6u + clofSet * 3u]), 0, 255);
+    let g = clamp(i32((rgba >> 8u) & 0xFFu) +
+      bitcast<i32>(lines[base + 7u + clofSet * 3u]), 0, 255);
+    let b = clamp(i32((rgba >> 16u) & 0xFFu) +
+      bitcast<i32>(lines[base + 8u + clofSet * 3u]), 0, 255);
+    rgba = u32(r) | (u32(g) << 8u) | (u32(b) << 16u) |
+           0xFF000000u;
+  }
+  outFb[y * params.width + x] = rgba;
+}
+`;
+
+
   var PRESENT_WGSL = /* wgsl */`
 struct Params {
   srcW: u32, srcH: u32, dstW: u32, dstH: u32,
@@ -3181,7 +3963,7 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     };
   }
 
-  var FB_BYTES = 400 * 254 * 4; // maior quadro: UMK3 400x254
+  var FB_BYTES = 704 * 512 * 4; // maior quadro: Saturn 704x512
   // (Capcom 384x224/rotate270 224x384, Mega Drive H40
   // 320x240, Galaga 224x288 e SNES/NES 256x240 cabem)
 
@@ -3395,6 +4177,32 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         { binding: 3, resource: { buffer: this.umk3Buffers[3] } },
         { binding: 4, resource: { buffer: this.fbBuffer } },
         { binding: 5, resource: { buffer: this.umk3Uniform } }
+      ]
+    });
+
+    // Saturn: snapshots VRAM/CRAM/LUT/FB + linhas (128 u32 x
+    // 512) por quadro; misc 64 u32 vai no uniform (só os 4
+    // primeiros: width/height/words/fb_len do estado).
+    this.saturnBuffers = [stateBuf(512 * 1024), stateBuf(4096),
+                          stateBuf(4096), stateBuf(512 * 1024),
+                          stateBuf(512 * 128 * 4)];
+    this.saturnUniform = d.createBuffer({
+      size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    var saturnMod = this._shader(SATURN_WGSL, 'saturn-raster');
+    this.saturnPipeline = d.createComputePipeline({
+      layout: 'auto', compute: { module: saturnMod, entryPoint: 'main' }
+    });
+    this.saturnBindGroup = d.createBindGroup({
+      layout: this.saturnPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.saturnBuffers[0] } },
+        { binding: 1, resource: { buffer: this.saturnBuffers[1] } },
+        { binding: 2, resource: { buffer: this.saturnBuffers[2] } },
+        { binding: 3, resource: { buffer: this.saturnBuffers[3] } },
+        { binding: 4, resource: { buffer: this.saturnBuffers[4] } },
+        { binding: 5, resource: { buffer: this.fbBuffer } },
+        { binding: 6, resource: { buffer: this.saturnUniform } }
       ]
     });
 
@@ -3674,6 +4482,20 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
       uploads.push([this.umk3Buffers[1], state.buffers[1]]);
       uploads.push([this.umk3Buffers[2], state.buffers[2]]);
       uploads.push([this.umk3Buffers[3], state.buffers[3]]);
+    } else if (state.kind === KIND.saturn) {
+      // misc: [width, height, words/linha, fb_len, frame, ...]
+      pipeline = this.saturnPipeline;
+      bindGroup = this.saturnBindGroup;
+      gx = Math.ceil(state.width / 64);
+      gy = Math.ceil(state.height / 4);
+      var smisc = new DataView(state.buffers[5].buffer,
+        state.buffers[5].byteOffset, 16);
+      d.queue.writeBuffer(this.saturnUniform, 0, new Uint32Array([
+        state.width, state.height,
+        smisc.getUint32(8, true) || 128,
+        smisc.getUint32(12, true)]));
+      for (var si = 0; si < 5; si++)
+        uploads.push([this.saturnBuffers[si], state.buffers[si]]);
     } else {
       throw new Error('raster GPU: sistema sem suporte (kind ' +
         state.kind + ')');
@@ -3843,7 +4665,7 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   GpuRaster.prototype.destroy = function () {
     var bufs = [this.fbBuffer, this.snesUniform, this.tileUniform,
       this.galagaUniform, this.neogeoUniform, this.capcomUniform,
-      this.konamiUniform, this.umk3Uniform,
+      this.konamiUniform, this.umk3Uniform, this.saturnUniform,
       this.presentUniform, this.queryBuffer, this.queryReadBuffer]
       .concat(this.snesBuffers || [], this.tileBuffers || [],
               this.galagaBuffers || [], this.neogeoBuffers || [],
@@ -3852,7 +4674,7 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
               this.capcomStaticBuffers || [],
               this.konamiBuffers || [],
               this.konamiStaticBuffers || [],
-              this.umk3Buffers || []);
+              this.umk3Buffers || [], this.saturnBuffers || []);
     for (var i = 0; i < bufs.length; i++)
       if (bufs[i]) bufs[i].destroy();
     if (this.outTexture) this.outTexture.destroy();
@@ -3882,7 +4704,7 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     CAPCOM_WGSL: CAPCOM_WGSL,
     KONAMI_WGSL: KONAMI_WGSL, KONAMI245_WGSL: KONAMI245_WGSL,
     KONAMI247_WGSL: KONAMI247_WGSL,
-    UMK3_WGSL: UMK3_WGSL,
+    UMK3_WGSL: UMK3_WGSL, SATURN_WGSL: SATURN_WGSL,
     PRESENT_WGSL: PRESENT_WGSL
   };
   if (typeof module !== 'undefined' && module.exports) {
