@@ -48,19 +48,89 @@
  */
 'use strict';
 
+/* Capacidades do aparelho + plano de fallback (capabilities.js,
+   carregado antes): TV webOS tem Chromium congelado por geração
+   (6=79, 22=87, 23=94, 24=108) — SIMD wasm/WebGPU/COI/AudioWorklet
+   podem não existir ou pendurar. Detecta por capacidade, escolhe
+   single-thread/base wasm/WebGL-Canvas2D/buffers quando preciso e
+   NUNCA deixa "emu 0,00 ms" calado: etapa nomeada + watchdog +
+   diagnóstico exportável (botão Diagnóstico). */
+const CAPS = window.WebCaps ? window.WebCaps.probeBrowser(window) : null;
+const PLAN = window.WebCaps && CAPS ? window.WebCaps.plan(CAPS) : {
+  threadMode: 'single', threadReason: 'SINGLE-THREAD (capabilities.js ausente)',
+  wasmOrder: ['emulator-base.wasm', 'emulator.wasm'],
+  wasmLabel: 'wasm base', presenters: ['canvas2d'], audio: 'buffer',
+  maxCanvasW: 1920, maxCanvasH: 1080, maxDpr: 1,
+  benchMaxW: 1280, benchMaxH: 720, maxWholeGameBytes: 0, reasons: []
+};
+const withTimeout = window.WebCaps
+  ? window.WebCaps.withTimeout
+  : (p) => Promise.resolve(p);
+
+/* Log de diagnóstico compartilhado com o watchdog inline do
+   index.html (ele captura erro antes do app.js parsear/rodar). */
+const diagLogLines = window.__emuDiagLog || (window.__emuDiagLog = []);
+function diagLog(text) {
+  const line = '[' + new Date().toISOString().slice(11, 19) + '] ' + text;
+  diagLogLines.push(line);
+  if (diagLogLines.length > 300) diagLogLines.splice(0, diagLogLines.length - 300);
+  try { console.log('[diag]', text); } catch (e) { /* ok */ }
+  try { refreshDiagPanel(); } catch (e) { /* painel ainda não montado */ }
+}
+/* Etapa atual do boot/abertura: o watchdog nomeia onde parou. */
+const bootStage = { stage: 'boot', since: performance.now(), travadoAnnounced: '' };
+function setStage(stage) {
+  if (bootStage.stage !== stage) diagLog('etapa: ' + stage);
+  bootStage.stage = stage;
+  bootStage.since = performance.now();
+  bootStage.travadoAnnounced = '';
+}
+window.addEventListener('error', (e) => {
+  diagLog('erro JS: ' + (e.message || e.type) +
+    (e.filename ? ' @ ' + String(e.filename).split('/').pop() + ':' + e.lineno : ''));
+});
+window.addEventListener('unhandledrejection', (e) => {
+  diagLog('promise rejeitada sem catch: ' +
+    (e.reason && e.reason.message ? e.reason.message : String(e.reason)));
+});
+diagLog('boot: ' + (CAPS && CAPS.ua.webosLabel ? CAPS.ua.webosLabel + ' · ' : '') +
+  'plano thread=' + PLAN.threadMode + ' wasm=' + PLAN.wasmOrder[0] +
+  ' apresentação=' + (PLAN.presenters.join('>') || 'nenhuma') +
+  ' áudio=' + PLAN.audio);
+PLAN.reasons.forEach((r) => diagLog('fallback: ' + r));
+
 /* GitHub Pages não deixa mandar COOP/COEP: o service worker coi.js
    adiciona os cabeçalhos e recarrega 1x p/ liberar SharedArrayBuffer.
-   Sem service worker (ou Safari antigo recusando), segue o fallback
-   single-thread declarado no overlay — nunca tela morta. */
+   Sem service worker, sem isolamento (TV webOS) ou com timeout, segue
+   o fallback single-thread declarado — nunca tela morta. O registro
+   NÃO bloqueia o boot: quem decide o modo é o COI no init(). */
 if ('serviceWorker' in navigator && !window.crossOriginIsolated) {
-  navigator.serviceWorker.register('coi.js').then((reg) => {
-    let reloaded = false;
-    try { reloaded = !!sessionStorage.getItem('coi-reloaded'); } catch (e) { /* privado */ }
-    if (reg.active && !reloaded) {
+  let reloaded = false;
+  try { reloaded = !!sessionStorage.getItem('coi-reloaded'); } catch (e) { /* privado */ }
+  if (reloaded) {
+    diagLog('service worker coi.js já recarregou 1x e segue SEM ' +
+      'crossOriginIsolated neste aparelho: single-thread declarado');
+  } else {
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
       try { sessionStorage.setItem('coi-reloaded', '1'); } catch (e) { /* privado */ }
+      diagLog('service worker assumiu: recarregando 1x p/ COOP/COEP');
       location.reload();
-    }
-  }).catch(() => {});
+    });
+    withTimeout(navigator.serviceWorker.register('coi.js'), 6000,
+      'registrar service worker coi.js').then((reg) => {
+      diagLog('service worker coi.js registrado (ativo=' + !!reg.active +
+        ', instalando=' + !!reg.installing + ', esperando=' + !!reg.waiting + ')');
+      if (reg.active && navigator.serviceWorker.controller) {
+        try { sessionStorage.setItem('coi-reloaded', '1'); } catch (e) { /* privado */ }
+        location.reload();
+      }
+    }).catch((e) => {
+      diagLog('service worker coi.js indisponível (' + e.message +
+        '): single-thread declarado');
+    });
+  }
+} else if (!window.crossOriginIsolated) {
+  diagLog('sem service worker neste navegador: single-thread declarado');
 }
 
 /* Compatibilidade (compat.js, carregado antes): iPhone 7 Plus para
@@ -70,7 +140,9 @@ const COMPAT = window.WebCompat || null;
 const WASM_DETECT = COMPAT ? COMPAT.detectWasm()
   : { simd: false, bulkMemory: false, variant: 'base', label: 'wasm base' };
 const OLD_IOS = COMPAT ? COMPAT.isOldIos(navigator.userAgent) : false;
-const MAX_GAME_BYTES = COMPAT ? COMPAT.maxGameBytes(navigator.userAgent) : 0;
+const MAX_GAME_BYTES = Math.max(
+  COMPAT ? COMPAT.maxGameBytes(navigator.userAgent) : 0,
+  PLAN.maxWholeGameBytes || 0);
 
 /* ---------------- contrato SAB (cópia de worker.js) ---------------- */
 const MAX_W = 1280, MAX_H = 720;
@@ -129,7 +201,11 @@ const els = {
   roomsStatus: $('rooms-status'), netplayPane: $('netplay-pane'),
   btnNetplayCreate: $('btn-netplay-create'),
   btnNetplayConnect: $('btn-netplay-connect'),
-  btnNetplayDisconnect: $('btn-netplay-disconnect')
+  btnNetplayDisconnect: $('btn-netplay-disconnect'),
+  btnDiag: $('btn-diag'), diagPanel: $('diag-panel'),
+  diagText: $('diag-text'), btnDiagCopy: $('btn-diag-copy'),
+  btnDiagDownload: $('btn-diag-download'),
+  btnDiagClose: $('btn-diag-close')
 };
 
 /* Raster GPU + eixos F9/Shift+F9 (gpu-raster.js, carregado antes).
@@ -236,6 +312,9 @@ const state = {
   gameMeta: null,
   coreKind: 'nenhum',     // 'wasm' | 'demo' | 'nenhum' | 'erro'
   threadMode: 'single',   // 'worker' | 'single'
+  threadReason: PLAN.threadReason,
+  framesPresented: 0,     // quadros apresentados do jogo atual (0 = sem quadro ainda)
+  workerReady: false,
   audioMode: 'mudo',      // 'worklet-sab' | 'worklet-chunks' | 'buffer' | 'mudo'
   fbW: 0, fbH: 0,
   // Último quadro p/ repintar ao trocar eixo/F10 pausado:
@@ -638,10 +717,15 @@ function currentButtons() {
 /*   syncForBench() espera o trabalho terminar (só na bancada)        */
 /* ================================================================== */
 function presentationDstSize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  /* Teto por aparelho (capabilities.js): TV webOS 4K apresenta em
+     no máximo 1920x1080 dpr 1 (a TV faz o upscale final); escalar
+     Canvas2D/WebGL p/ 3840x2160 no Chromium da TV comia o quadro. */
+  const dpr = Math.min(window.devicePixelRatio || 1, PLAN.maxDpr || 2);
   return {
-    w: Math.max(1, Math.round(els.stage.clientWidth * dpr)),
-    h: Math.max(1, Math.round(els.stage.clientHeight * dpr))
+    w: Math.max(1, Math.min(PLAN.maxCanvasW || 3840,
+      Math.round(els.stage.clientWidth * dpr))),
+    h: Math.max(1, Math.min(PLAN.maxCanvasH || 2160,
+      Math.round(els.stage.clientHeight * dpr)))
   };
 }
 
@@ -1281,7 +1365,8 @@ async function benchmarkPresenter(p) {
     fb[i + 3] = 255;
   }
   const stage = presentationDstSize();
-  const dst = { w: Math.min(stage.w, 1600), h: Math.min(stage.h, 900) };
+  const dst = { w: Math.min(stage.w, PLAN.benchMaxW || 1600),
+                h: Math.min(stage.h, PLAN.benchMaxH || 900) };
   for (let i = 0; i < 2; i++) { // aquecimento (compila/aloca)
     p.present(fb, W, H, true, dst); // esticado: pior caso de escala
     await p.syncForBench();
@@ -1309,23 +1394,31 @@ async function initPresenters() {
     const p = presenters[meta.id];
     if (!p) continue;
     try {
-      await p.init();
+      /* Timeout por caminho: requestAdapter/contexto pendurado na
+         TV não pode travar o boot — cai p/ o próximo da cadeia. */
+      await withTimeout(p.init(), meta.id === 'webgpu' ? 4000 : 2500,
+        'apresentação ' + meta.id);
       p.ok = true;
       p.reason = '';
     } catch (e) {
       p.ok = false;
       p.reason = e && e.message ? e.message : String(e);
+      diagLog('apresentação ' + meta.id + ' indisponível: ' + p.reason);
     }
   }
   for (const meta of PS.PRESENTERS) {
     const p = presenters[meta.id];
     if (!p || !p.ok) continue;
     try {
-      await benchmarkPresenter(p);
+      await withTimeout(benchmarkPresenter(p), 6000,
+        'bancada de apresentação ' + meta.id);
+      diagLog('bancada ' + meta.id + ': ' +
+        (p.benchMs === null ? 'sem medição' : PS.formatMs(p.benchMs) + ' ms'));
     } catch (e) {
       p.ok = false;
       p.benchMs = null;
       p.reason = 'bancada falhou: ' + (e && e.message ? e.message : e);
+      diagLog('apresentação ' + meta.id + ' fora da cadeia: ' + p.reason);
     }
   }
   const choice = PS.choosePresenter(presenterCandidates());
@@ -1743,19 +1836,34 @@ const audio = {
     } catch (e) { /* sem saída ainda; start() tenta de novo */ }
   },
   async start(sab) {
-    if (this.ctx && this.node) {
-      if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
-      return;
-    }
-    if (this.ctx && state.audioMode === 'buffer') {
-      if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
-      return;
-    }
+    /* Áudio NUNCA bloqueia a abertura: addModule/resume pendurados
+       (webOS sem gesto válido) viram fallback declarado com timeout,
+       e o jogo abre mesmo assim — era um caminho p/ "emu 0,00 ms". */
+    const resumeSafe = async () => {
+      if (this.ctx && this.ctx.state !== 'running') {
+        await withTimeout(this.ctx.resume(), 1500, 'AudioContext.resume')
+          .catch((e) => diagLog('áudio: ' + e.message +
+            ' (segue sem travar o jogo)'));
+      }
+    };
+    if (this.ctx && this.node) { await resumeSafe(); return; }
+    if (this.ctx && state.audioMode === 'buffer') { await resumeSafe(); return; }
     const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) { state.audioMode = 'mudo'; return; }
-    if (!this.ctx) this.ctx = new AC({ latencyHint: 'interactive' });
+    if (!AC) { state.audioMode = 'mudo'; diagLog('áudio: sem AudioContext (mudo declarado)'); return; }
+    if (!this.ctx) {
+      try { this.ctx = new AC({ latencyHint: 'interactive' }); }
+      catch (e) {
+        state.audioMode = 'mudo';
+        diagLog('áudio: AudioContext recusou (' + e.message + '), mudo declarado');
+        return;
+      }
+    }
     try {
-      await this.ctx.audioWorklet.addModule(new URL('audio-worklet.js', location.href));
+      if (!this.ctx.audioWorklet || !window.AudioWorkletNode)
+        throw new Error('AudioWorklet ausente neste navegador');
+      await withTimeout(
+        this.ctx.audioWorklet.addModule(new URL('audio-worklet.js', location.href)),
+        3000, 'AudioWorklet.addModule');
       this.node = new AudioWorkletNode(this.ctx, 'emu-audio', {
         numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
         processorOptions: sab
@@ -1779,11 +1887,18 @@ const audio = {
       // fallback declarado: chunks agendados com AudioBufferSourceNode
       this.node = null;
       state.audioMode = 'buffer';
-      setStatus('AudioWorklet indisponível (' + e.message + ') — áudio por fallback de buffers');
+      diagLog('áudio: AudioWorklet indisponível (' + e.message +
+        ') — fallback de buffers, jogo não espera');
+      if (!state.gameName) setStatus('AudioWorklet indisponível (' + e.message + ') — áudio por fallback de buffers');
     }
-    if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
+    await resumeSafe();
     if (this.ctx.state !== 'running') {
-      setStatus('áudio aguardando toque na tela (Safari/iOS) — toque num controle');
+      diagLog('áudio: contexto ' + this.ctx.state +
+        ' (aguardando gesto; emulação segue)');
+      if (!state.gameName) setStatus('áudio aguardando toque/clique — toque num controle');
+    } else {
+      diagLog('áudio: ' + state.audioMode + ' rodando a ' +
+        this.ctx.sampleRate + ' Hz');
     }
   },
   /* samples: Float32Array estéreo intercalado na taxa do core.
@@ -1857,7 +1972,11 @@ const singleHost = {
     } catch (e) {
       this.core = makeDemoCoreHere(this);
       state.coreKind = 'demo';
-      setStatus('core wasm não encontrado (' + e.message + ') — padrão de demonstração, nenhum jogo está rodando');
+      diagLog('core wasm NÃO carregou (single-thread): ' + e.message);
+      setStatus('erro: core wasm não carregou (' + e.message +
+        ') — DEMONSTRAÇÃO (sem core wasm), nenhum jogo está rodando. ' +
+        'Abra o Diagnóstico p/ ver as tentativas.', true);
+      showDiagPanel();
     }
     this.core.open(gameBytes, biosBytes);
     /* Eixo F9 antes do primeiro quadro (estado GPU já vale no
@@ -2264,7 +2383,15 @@ const netplayUi = {
 };
 
 async function fetchWasmBytes(url) {
-  const resp = await fetch(url);
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 45000) : 0;
+  let resp;
+  try {
+    resp = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+  } catch (e) {
+    throw new Error(url.split('/').pop() + ': ' +
+      (e && e.name === 'AbortError' ? 'timeout de 45 s baixando o core' : e.message));
+  } finally { if (timer) clearTimeout(timer); }
   if (!resp.ok) throw new Error(url + ' -> HTTP ' + resp.status);
   if (url.indexOf('.b64') < 0) return resp.arrayBuffer();
   const text = await resp.text();
@@ -2283,16 +2410,32 @@ async function loadWasmCoreHere(system, wasmUrls, host) {
        inteiro só com escolha explícita. */
     emu_disc_range_read: () => -1
   } };
-  let lastErr = null;
+  const attempts = [];
   for (const url of wasmUrls) {
+    const name = url.split('/').pop();
     try {
+      setStage('baixar-core');
       const bytes = await fetchWasmBytes(url);
-      const { instance } = await WebAssembly.instantiate(bytes, imports);
-      state.wasmFile = url.split('/').pop();
+      const size = bytes.byteLength || bytes.length || 0;
+      setStage('instanciar-core');
+      if (typeof WebAssembly.validate === 'function' &&
+          !WebAssembly.validate(bytes)) {
+        throw new Error('WebAssembly.validate recusou (features ' +
+          'acima deste Chromium — ex.: SIMD no webOS antigo)');
+      }
+      const { instance } = await withTimeout(
+        WebAssembly.instantiate(bytes, imports), 30000,
+        'instanciar ' + name);
+      state.wasmFile = name;
+      diagLog('core wasm OK (single-thread): ' + name + ' (' +
+        Math.round(size / 1048576 * 10) / 10 + ' MiB)');
       return makeWasmCoreHere(instance, system, host);
-    } catch (e) { lastErr = e; }
+    } catch (e) {
+      attempts.push(name + ': ' + (e && e.message ? e.message : e));
+      diagLog('tentativa de core falhou — ' + attempts[attempts.length - 1]);
+    }
   }
-  throw lastErr || new Error('nenhum wasm tentado');
+  throw new Error(attempts.join(' | ') || 'nenhum wasm tentado');
 }
 
 function makeWasmCoreHere(instance, system, host) {
@@ -2488,8 +2631,17 @@ const workerHost = {
   },
   staging: new Uint8Array(MAX_W * MAX_H * 4),
   available() {
-    return window.crossOriginIsolated === true &&
-      typeof SharedArrayBuffer !== 'undefined' && typeof Worker !== 'undefined';
+    return PLAN.threadMode === 'worker' &&
+      window.crossOriginIsolated === true &&
+      typeof SharedArrayBuffer !== 'undefined' &&
+      typeof Worker !== 'undefined' && typeof Atomics !== 'undefined';
+  },
+  _readyWaiters: [],
+  waitReady(timeoutMs) {
+    if (state.workerReady) return Promise.resolve();
+    return withTimeout(new Promise((resolve, reject) => {
+      this._readyWaiters.push({ resolve, reject });
+    }), timeoutMs || 6000, 'worker de emulação responder (ready)');
   },
   init() {
     this.sab = new SharedArrayBuffer(SAB_BYTES);
@@ -2500,7 +2652,16 @@ const workerHost = {
     this.worker = new Worker(new URL('worker.js', location.href));
     this.worker.onmessage = (ev) => {
       const msg = ev.data || {};
-      if (msg.type === 'opened') {
+      if (msg.type === 'ready') {
+        state.workerReady = true;
+        diagLog('worker de emulação pronto (SAB ' +
+          Math.round(SAB_BYTES / 1048576 * 10) / 10 + ' MiB)');
+        const waiters = this._readyWaiters.splice(0);
+        for (const w of waiters) w.resolve();
+      } else if (msg.type === 'opened') {
+        diagLog('worker abriu o jogo: kind=' + msg.kind +
+          ' sistema=' + msg.system);
+        setStage('primeiro-quadro');
         state.coreKind = msg.kind;
         setStatus((msg.kind === 'wasm' ? 'rodando: ' : 'DEMONSTRAÇÃO (sem core wasm): ') +
           state.gameName + ' [' + msg.system + '] · raster ' +
@@ -2567,10 +2728,16 @@ const workerHost = {
         ps1Ack(msg.seq || 0); // destrava o backpressure
       } else if (msg.type === 'demo') {
         state.coreKind = 'demo';
-        setStatus(msg.text);
+        diagLog('worker sem core wasm: ' + msg.text);
+        setStatus('erro: ' + msg.text +
+          ' Abra o Diagnóstico p/ ver as tentativas.', true);
+        showDiagPanel();
       } else if (msg.type === 'error') {
         state.coreKind = 'erro';
-        setStatus('erro: ' + msg.text);
+        diagLog('erro do worker/core: ' + msg.text);
+        setStatus('erro: ' + msg.text +
+          ' (etapa: ' + bootStage.stage + ') — abra o Diagnóstico.', true);
+        showDiagPanel();
         workerHost._settleOpenWaiters(new Error(msg.text));
       } else if (msg.type === 'np-reply') {
         const pending = npPending.get(msg.id);
@@ -2586,10 +2753,20 @@ const workerHost = {
       } else if (msg.type === 'np-error') {
         if (netplayUi.session) netplayUi.session.noteCoreError(msg.code);
       } else if (msg.type === 'log') {
-        console.log('[worker]', msg.text);
+        diagLog('[worker] ' + msg.text);
       }
     };
-    this.worker.onerror = (e) => setStatus('erro no worker: ' + e.message);
+    this.worker.onerror = (e) => {
+      const text = (e && e.message) || 'worker morreu sem mensagem ' +
+        '(script recusado neste Chromium?)';
+      diagLog('erro no worker: ' + text);
+      const waiters = this._readyWaiters.splice(0);
+      for (const w of waiters) w.reject(new Error(text));
+      workerHost._settleOpenWaiters(new Error(text));
+      setStatus('erro no worker: ' + text +
+        ' — abra o Diagnóstico; recarregar cai p/ single-thread ' +
+        'se o worker não responder.', true);
+    };
     this.worker.postMessage({ type: 'init', sab: this.sab });
   },
   open(system, gameBuffer, biosBytes, wasmUrls) {
@@ -2791,8 +2968,9 @@ function wasmUrlsFor(system) {
   /* Por capacidade: SIMD+bulk -> emulator.wasm; Safari/iOS antigo
      (sem SIMD) -> emulator-base.wasm primeiro. Cada um também na
      forma .gz.b64 do GitHub Pages; o outro é fallback. */
-  const files = COMPAT ? COMPAT.wasmFileOrder(WASM_DETECT)
-    : ['emulator-base.wasm', 'emulator.wasm'];
+  const files = PLAN.wasmOrder ||
+    (COMPAT ? COMPAT.wasmFileOrder(WASM_DETECT)
+      : ['emulator-base.wasm', 'emulator.wasm']);
   const urls = [];
   for (const f of files) {
     urls.push(new URL(f + '.gz.b64', location.href).href);
@@ -2895,6 +3073,11 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
     }
   }
   state.paused = false;
+  state.framesPresented = 0;
+  state.emuMs = 0; state.renderMs = 0; state.apresMs = 0;
+  setStage('bios');
+  diagLog('abrindo ' + name + ' [' + system + '] em ' +
+    state.threadMode + ' (' + state.threadReason + ')');
   resetPacingCounters(); // jogo novo: deadline e contadores do zero
   /* Eixo F9 p/ este sistema (GPU onde existe, ou a preferência
      do usuário); eixo de apresentação fica como está. */
@@ -2927,19 +3110,42 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
         : ' — o core pode recusar ou rodar sem ela'));
   }
 
-  await audio.start(state.threadMode === 'worker' ? workerHost.sab : null);
+  setStage('audio');
+  /* Áudio com teto: se pendurar, o jogo abre mesmo assim e o
+     áudio se resolve em segundo plano/fallback declarado. */
+  await withTimeout(
+    audio.start(state.threadMode === 'worker' ? workerHost.sab : null),
+    5000, 'iniciar áudio').catch((e) => {
+      diagLog('áudio não iniciou a tempo (' + e.message +
+        '): abrindo o jogo sem esperar');
+      if (state.audioMode === 'mudo') state.audioMode = 'buffer';
+    });
   els.dropzone.hidden = true;
+  setStage(opts.disc ? 'disco-range' : 'abrir-jogo');
 
   if (state.threadMode === 'worker') {
-    const opened = opts.awaitOpened
-      ? workerHost.waitOpened(opts.disc ? 180000 : 20000) : null;
+    /* Sempre aguardar a confirmação (com teto): abertura que não
+       confirma vira erro nomeado + diagnóstico, nunca 0,00 ms. */
+    const opened = workerHost.waitOpened(opts.disc ? 180000 : 60000);
     if (opts.disc) {
       workerHost.openDisc(system, opts.disc.descriptor, biosBytes,
         wasmUrlsFor(system));
     } else {
       workerHost.open(system, gameBuffer, biosBytes, wasmUrlsFor(system));
     }
-    if (opened) await opened;
+    try {
+      await opened;
+    } catch (e) {
+      state.coreKind = 'erro';
+      diagLog('worker não abriu ' + name + ': ' + e.message +
+        ' (etapa: ' + bootStage.stage + ')');
+      setStatus('erro: o worker não abriu "' + name + '" (' + e.message +
+        '). Etapa: ' + bootStage.stage +
+        '. Abra o Diagnóstico e tente de novo; se repetir, ' +
+        'recarregue a página.', true);
+      showDiagPanel();
+      if (opts.awaitOpened) throw e;
+    }
   } else if (opts.disc) {
     state.coreKind = 'erro';
     setStatus('erro: disco sob demanda exige worker+SAB ' +
@@ -2950,11 +3156,17 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
   } else {
     try {
       await singleHost.open(system, new Uint8Array(gameBuffer), biosBytes, wasmUrlsFor(system));
-      setStatus((state.coreKind === 'wasm' ? 'rodando: ' : 'DEMONSTRAÇÃO (sem core wasm): ') +
-        name + ' [' + system + '] — single-thread');
+      setStage('primeiro-quadro');
+      if (state.coreKind === 'wasm') {
+        setStatus('rodando: ' + name + ' [' + system + '] — single-thread (' +
+          state.threadReason + ')');
+      }
     } catch (e) {
       state.coreKind = 'erro';
-      setStatus('erro ao abrir: ' + e.message);
+      diagLog('erro ao abrir (single-thread): ' + e.message);
+      setStatus('erro ao abrir: ' + e.message +
+        ' (etapa: ' + bootStage.stage + ') — abra o Diagnóstico.', true);
+      showDiagPanel();
       if (opts.awaitOpened) throw e;
     }
   }
@@ -3154,7 +3366,10 @@ async function loadCatalog() {
   els.catalogStatus.textContent = 'carregando catálogo de ' + catalogServer() + '…';
   renderCatalog();
   try {
-    const resp = await fetch(catalogServer() + '/games.json', { mode: 'cors' });
+    setStage('biblioteca');
+    const resp = await withTimeout(
+      fetch(catalogServer() + '/games.json', { mode: 'cors' }),
+      20000, 'baixar catálogo do servidor');
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
     const list = Array.isArray(data) ? data : (data.games || []);
@@ -3185,7 +3400,10 @@ async function loadCatalog() {
   }
 }
 async function fetchWithProgress(url, label) {
-  const resp = await fetch(url, { mode: 'cors' });
+  setStage('baixar-jogo');
+  diagLog('baixando jogo: ' + label);
+  const resp = await withTimeout(fetch(url, { mode: 'cors' }),
+    30000, 'conectar p/ baixar ' + label);
   if (!resp.ok) throw new Error(label + ': HTTP ' + resp.status);
   const total = Number(resp.headers.get('content-length')) || 0;
   if (MAX_GAME_BYTES && total > MAX_GAME_BYTES) {
@@ -3239,7 +3457,13 @@ async function fetchWithProgress(url, label) {
    todas as tracks; PS1/PS2 só a de dados (o Disc deles é
    imagem única, CD-DA extra declarado). */
 async function openCatalogDiscRange(game, bios) {
-  const cache = await DiscRange.createOpfsCache();
+  setStage('disco-range');
+  const cache = await withTimeout(DiscRange.createOpfsCache(), 3000,
+    'cache OPFS do disco sob demanda').catch((e) => {
+      diagLog('disco sob demanda: ' + e.message +
+        ' — cache só em memória, declarado');
+      return null;
+    });
   const readers = [];
   const onProgress = () => discProgressStatus();
   const mkReader = (rom, expectedSize) => {
@@ -3442,20 +3666,47 @@ function updateOverlay(now) {
      Crítico (banner/status) e jogadores do netplay são outros
      elementos e não passam por aqui. */
   if (overlayMode === 'oculto') return;
+  const boot = window.WebCaps ? window.WebCaps.bootState({
+    stage: bootStage.stage, stageSinceMs: bootStage.since,
+    nowMs: now, framesPresented: state.framesPresented,
+    gameOpen: !!state.gameName, paused: state.paused
+  }) : null;
+  if (boot && boot.kind === 'travado' &&
+      bootStage.travadoAnnounced !== bootStage.stage) {
+    bootStage.travadoAnnounced = bootStage.stage;
+    diagLog('watchdog: ' + boot.text);
+    setStatus('erro: ' + boot.text, true);
+    showDiagPanel();
+  }
   if (overlayMode === 'resumido') {
-    els.overlay.textContent = OM.summaryText({
-      gameFps: state.gameFps, emuMs: state.emuMs,
-      renderMs: state.renderMs, apresMs: state.apresMs,
-      paused: state.paused
-    });
+    /* Sem quadro ainda: etapa nomeada, nunca "emu 0,00 ms". */
+    els.overlay.textContent = state.framesPresented > 0
+      ? OM.summaryText({
+          gameFps: state.gameFps, emuMs: state.emuMs,
+          renderMs: state.renderMs, apresMs: state.apresMs,
+          paused: state.paused
+        })
+      : (boot ? boot.text : 'sem quadro ainda');
+    return;
+  }
+  if (state.framesPresented === 0 && state.gameName) {
+    els.overlay.textContent =
+      (boot ? boot.text : 'sem quadro ainda') + '\n' +
+      'emu — + render — + apres — = — ms (sem medição ainda)\n' +
+      state.threadReason + ' · ' + PLAN.wasmLabel +
+      (state.wasmFile ? ' (' + state.wasmFile + ')' : '') +
+      ' · apresentação ' +
+      GR.presenterLabel(state.axes, state.activePresenterId) +
+      ' · áudio ' + state.audioMode;
     return;
   }
   const p = activePresenter();
   const bench = p && p.ok && p.benchMs !== null && p.benchMs !== undefined
     ? ' · bancada apres ' + PS.formatMs(p.benchMs) + ' ms' : '';
-  const thread = state.threadMode === 'worker'
-    ? 'worker+SAB (crossOriginIsolated)'
-    : 'SINGLE-THREAD (sem COOP/COEP)';
+  const thread = state.threadReason ||
+    (state.threadMode === 'worker'
+      ? 'worker+SAB (crossOriginIsolated)'
+      : 'SINGLE-THREAD (sem COOP/COEP)');
   const core = state.coreKind === 'wasm' ? 'core wasm'
     : state.coreKind === 'demo' ? 'DEMO sem core wasm'
     : state.coreKind;
@@ -3501,10 +3752,18 @@ function updateOverlay(now) {
     (state.discRange && discStats()
       ? DiscRange.statsLine(discStats()) + ' · cache ' +
         state.discRange.cacheKind + '\n' : '') +
-    thread + ' · ' + WASM_DETECT.label +
+    thread + ' · ' + PLAN.wasmLabel +
     (state.wasmFile ? ' (' + state.wasmFile + ')' : '') +
     ' · áudio ' + state.audioMode +
     (audio.underruns ? ' (underrun ' + audio.underruns + ' amostras/s)' : '');
+  /* Medição real abaixo de 0,005 ms não é "0,00" (parece parado):
+     com quadro apresentado, vira <0,01. */
+  if (state.framesPresented > 0) {
+    els.overlay.textContent = els.overlay.textContent
+      .replace('emu 0,00', 'emu <0,01')
+      .replace('render 0,00', 'render <0,01')
+      .replace('apres 0,00', 'apres <0,01');
+  }
 }
 
 /* rAF só agenda e apresenta — quem libera quadro emulado é o
@@ -3585,6 +3844,7 @@ function mainLoop(now) {
     if (frame.gpuState) {
       const r = presentGpuFrame(frame);
       if (r) {
+        state.framesPresented++;
         state.fbW = frame.w;
         state.fbH = frame.h;
         state.emuMs = ema(state.emuMs, frame.emuUs / 1000, 0.12);
@@ -3598,6 +3858,7 @@ function mainLoop(now) {
          conclusão (ou ficam), pacing não espera nada aqui. */
     } else {
       const apres = presentFrame(frame.fb, frame.w, frame.h);
+      state.framesPresented++;
       state.fbW = frame.w;
       state.fbH = frame.h;
       state.lastFrame = { type: 'fb', fb: frame.fb, w: frame.w, h: frame.h };
@@ -3936,44 +4197,176 @@ function wireUi() {
 }
 
 /* ================================================================== */
+/* Diagnóstico exportável (TV: fotografar/copiar/baixar o texto)       */
+/* ================================================================== */
+function diagTextNow() {
+  const boot = window.WebCaps ? window.WebCaps.bootState({
+    stage: bootStage.stage, stageSinceMs: bootStage.since,
+    nowMs: performance.now(), framesPresented: state.framesPresented,
+    gameOpen: !!state.gameName, paused: state.paused
+  }) : null;
+  const stateLine = (boot ? boot.text : '') +
+    ' · jogo=' + (state.gameName || 'nenhum') +
+    ' · sistema=' + (state.system || '-') +
+    ' · core=' + state.coreKind +
+    ' · quadros apresentados=' + state.framesPresented +
+    ' · emu=' + state.emuMs.toFixed(2) + 'ms render=' +
+    state.renderMs.toFixed(2) + 'ms apres=' +
+    state.apresMs.toFixed(2) + 'ms' +
+    ' · apresentação ativa=' + state.activePresenterId +
+    ' (' + presentationSummary() + ')' +
+    ' · áudio=' + state.audioMode;
+  if (window.WebCaps && CAPS) {
+    return window.WebCaps.diagnosticsText(CAPS, PLAN, diagLogLines, {
+      when: new Date().toISOString(),
+      url: location.href.split('?')[0],
+      state: stateLine
+    });
+  }
+  return 'diagnóstico (capabilities.js ausente)\n' + stateLine +
+    '\n' + diagLogLines.join('\n');
+}
+function refreshDiagPanel() {
+  if (els.diagPanel && !els.diagPanel.hidden && els.diagText) {
+    els.diagText.value = diagTextNow();
+  }
+}
+function showDiagPanel() {
+  if (!els.diagPanel) return;
+  els.diagPanel.hidden = false;
+  refreshDiagPanel();
+}
+function wireDiag() {
+  if (els.btnDiag) els.btnDiag.addEventListener('click', () => {
+    if (els.diagPanel.hidden) showDiagPanel();
+    else els.diagPanel.hidden = true;
+  });
+  if (els.btnDiagClose) els.btnDiagClose.addEventListener('click', () => {
+    els.diagPanel.hidden = true;
+  });
+  if (els.btnDiagCopy) els.btnDiagCopy.addEventListener('click', async () => {
+    refreshDiagPanel();
+    const text = els.diagText.value;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        setStatus('diagnóstico copiado — cole onde for mandar');
+        return;
+      }
+      throw new Error('sem clipboard API');
+    } catch (e) {
+      els.diagText.focus();
+      els.diagText.select();
+      setStatus('diagnóstico selecionado — copie com o controle/teclado ' +
+        'ou use Baixar .txt');
+    }
+  });
+  if (els.btnDiagDownload) els.btnDiagDownload.addEventListener('click', () => {
+    refreshDiagPanel();
+    try {
+      const blob = new Blob([els.diagText.value],
+        { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'emuladores-zig-diagnostico.txt';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      setStatus('diagnóstico baixado (emuladores-zig-diagnostico.txt)');
+    } catch (e) {
+      diagLog('baixar diagnóstico falhou: ' + e.message);
+      setStatus('erro ao baixar o diagnóstico (' + e.message +
+        ') — copie o texto do painel', true);
+    }
+  });
+}
+
+/* ================================================================== */
 /* Início                                                              */
 /* ================================================================== */
 async function init() {
-  wireUi();
-  renderCatalog();
-  loadCatalog(); // biblioteca já aparece por padrão, lista do servidor
-  await biosStore.init();
-  await refreshBiosRows();
-
-  if (workerHost.available()) {
-    state.threadMode = 'worker';
-    workerHost.init();
-  } else {
-    state.threadMode = 'single';
-  }
-
-  // Cadeia de apresentação: testa WebGPU -> WebGL2 -> WebGL1 ->
-  // Canvas2D, mede o ms de cada suportado e escolhe o automático.
-  const choice = await initPresenters();
-  const summary = presentationSummary();
-  console.log('[apresentação]', summary,
-    '· automático:', choice ? choice.label + ' (' + choice.basis + ')' : 'nenhum');
-  els.coreStatus.textContent = 'apresentação: ' + summary +
-    ' · automático: ' + (choice ? choice.label : 'nenhum caminho') +
-    ' · thread: ' +
-    (state.threadMode === 'worker' ? 'worker + SharedArrayBuffer' : 'SINGLE-THREAD (sem COOP/COEP)') +
-    ' · raster: depende do sistema/jogo — ' + (gpuRaster
-      ? 'GPU WebGPU (compute) no ' + GR.readyText() +
-        ', pendente nos demais (próximo: ' +
-        (GR.RASTER_QUEUE[0] ? GR.RASTER_QUEUE[0].label : '—') +
-        ') [F9]'
-      : 'CPU wasm (' + webgpuRasterReason() + ') [F9]') +
-    ' · ' + WASM_DETECT.label +
-    (OLD_IOS ? ' · iOS antigo: teto de jogo ' + (MAX_GAME_BYTES / 1048576) + ' MB' : '');
-  setStatus('apresentação automática: ' + (choice ? choice.label : 'nenhum caminho') +
-    ' — ' + summary +
-    ' · F9 alterna o raster (CPU/GPU), Shift+F9 a apresentação');
+  /* rAF primeiro: overlay/watchdog vivos mesmo se uma etapa do
+     boot pendurar — o erro aparece nomeado, não "0,00 ms". */
   requestAnimationFrame(mainLoop);
+  wireDiag();
+  try {
+    wireUi();
+    renderCatalog();
+    loadCatalog(); // biblioteca já aparece por padrão, lista do servidor
+    setStage('bios');
+    await withTimeout(biosStore.init(), 4000, 'abrir cache de BIOS')
+      .catch((e) => {
+        diagLog(e.message + ' — BIOS só do servidor/apontada na hora');
+        biosStore.backend = biosStore.backend || 'idb';
+      });
+    await withTimeout(refreshBiosRows(), 4000, 'ler BIOS salva')
+      .catch((e) => diagLog(e.message));
+
+    if (workerHost.available()) {
+      state.threadMode = 'worker';
+      state.threadReason = PLAN.threadReason;
+      workerHost.init();
+      try {
+        await workerHost.waitReady(6000);
+      } catch (e) {
+        /* Worker não respondeu (script recusado/pendurado na TV):
+           cai p/ single-thread declarado em vez de abrir jogo num
+           worker morto e ficar no zero ms. */
+        diagLog('worker não ficou pronto (' + e.message +
+          '): caindo p/ SINGLE-THREAD declarado');
+        try { workerHost.worker.terminate(); } catch (err) { /* ok */ }
+        workerHost.worker = null;
+        state.threadMode = 'single';
+        state.threadReason = 'SINGLE-THREAD — worker não respondeu (' +
+          e.message + ')';
+        setStatus('aviso: worker de emulação não respondeu (' + e.message +
+          ') — seguindo SINGLE-THREAD declarado', true);
+      }
+    } else {
+      state.threadMode = 'single';
+      state.threadReason = PLAN.threadReason;
+      diagLog('thread: ' + state.threadReason);
+    }
+
+    // Cadeia de apresentação: testa WebGPU -> WebGL2 -> WebGL1 ->
+    // Canvas2D, mede o ms de cada suportado e escolhe o automático.
+    setStage('boot');
+    const choice = await withTimeout(initPresenters(), 20000,
+      'testar apresentação').catch((e) => {
+        diagLog(e.message + ' — apresentação segue no caminho que já subiu');
+        return null;
+      });
+    const summary = presentationSummary();
+    diagLog('apresentação: ' + summary + ' · automático: ' +
+      (choice ? choice.label : state.activePresenterId));
+    els.coreStatus.textContent = 'apresentação: ' + summary +
+      ' · automático: ' + (choice ? choice.label : state.activePresenterId) +
+      ' · thread: ' + state.threadReason +
+      ' · raster: depende do sistema/jogo — ' + (gpuRaster
+        ? 'GPU WebGPU (compute) no ' + GR.readyText() +
+          ', pendente nos demais (próximo: ' +
+          (GR.RASTER_QUEUE[0] ? GR.RASTER_QUEUE[0].label : '—') +
+          ') [F9]'
+        : 'CPU wasm (' + webgpuRasterReason() + ') [F9]') +
+      ' · ' + PLAN.wasmLabel +
+      (MAX_GAME_BYTES ? ' · teto de download inteiro ' +
+        Math.round(MAX_GAME_BYTES / 1048576) + ' MB neste aparelho' : '');
+    setStatus('pronto (' + state.threadReason + ') · apresentação ' +
+      (choice ? choice.label : state.activePresenterId) +
+      ' — clique num jogo da biblioteca');
+    setStage('');
+    bootStage.stage = '';
+  } catch (e) {
+    diagLog('boot falhou: ' + (e && e.message ? e.message : e));
+    setStatus('erro no início da página: ' +
+      (e && e.message ? e.message : e) +
+      ' — abra o Diagnóstico.', true);
+    showDiagPanel();
+  } finally {
+    window.__emuBooted = true;
+    if (window.__emuBootWatchdog) clearTimeout(window.__emuBootWatchdog);
+  }
 }
 
 init();

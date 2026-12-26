@@ -63,6 +63,7 @@
   <button id="btn-touch" type="button" title="Mostrar/ocultar controles de toque">🎮 Toque</button>
   <button id="btn-netplay" type="button" title="Netplay P2P: com jogo SNES/NES aberto, cria a sala dele (aparece na aba Netplay); sem jogo, abre a lista de salas p/ entrar e receber o jogo temporário (até 50 MB)">🌐 Netplay</button>
   <button id="btn-help" type="button" title="Ajuda, controles e BIOS">? Ajuda/BIOS</button>
+  <button id="btn-diag" type="button" title="Diagnóstico do aparelho: capacidades (TV webOS/Chromium, wasm, worker, apresentação, áudio), plano de fallback e log de etapas — copiar/baixar p/ mandar">🩺 Diagnóstico</button>
 </header>
 
 <main id="stage">
@@ -179,6 +180,26 @@
     </div>
   </div>
 </main>
+
+<!-- Diagnóstico exportável: abre sozinho se o boot/abertura travar
+     (watchdog nomeia a etapa) e pelo botão Diagnóstico. Na TV dá p/
+     fotografar, copiar ou baixar o .txt. -->
+<section id="diag-panel" hidden aria-label="Diagnóstico do aparelho">
+  <div class="diag-head">
+    <strong>🩺 Diagnóstico do aparelho</strong>
+    <span class="diag-actions">
+      <button id="btn-diag-copy" type="button">Copiar</button>
+      <button id="btn-diag-download" type="button">Baixar .txt</button>
+      <button id="btn-diag-close" type="button" aria-label="Fechar diagnóstico">✕ Fechar</button>
+    </span>
+  </div>
+  <p class="hint">Se o jogo não abrir (ex.: TV webOS parada sem quadro),
+    mande este texto: ele diz o Chromium do aparelho, o que existe ou não
+    (worker/SharedArrayBuffer, wasm SIMD/base, WebGPU/WebGL/Canvas2D,
+    AudioWorklet), o plano de fallback escolhido e a etapa onde parou.</p>
+  <textarea id="diag-text" readonly rows="18" spellcheck="false"
+    aria-label="Texto do diagnóstico"></textarea>
+</section>
 
 <aside id="panel" hidden>
   <button id="btn-panel-close" type="button" aria-label="Fechar">✕</button>
@@ -329,6 +350,14 @@
     em IndexedDB e áudio liberado no toque que escolhe o jogo. Não há
     WebGPU nem tela cheia de elemento no iPhone — vire de lado. Jogos
     acima de 192 MB são recusados com explicação (RAM da aba).
+    <strong>TV LG webOS (120 Hz):</strong> o Chromium é o do webOS
+    (6=79, 22=87, 23=94, 24=108) — sem SIMD nas gerações antigas o core
+    base entra sozinho; sem isolamento cross-origin roda single-thread
+    declarado; apresentação WebGL2/WebGL1/Canvas2D (sem WebGPU) com
+    canvas até 1920×1080; o jogo segue na taxa do console (~60 Hz),
+    não nos 120 Hz da TV. Se algo não abrir, o botão
+    <em>🩺 Diagnóstico</em> mostra capacidades, fallback e a etapa
+    onde parou, p/ copiar/baixar — nunca fica só no “emu 0,00 ms”.
   </p>
 
   <h2>Raster (F9), apresentação (Shift+F9) e overlay</h2>
@@ -386,6 +415,43 @@
      global Ps1Raster), depois do gpu-raster.js
      overlay-mode.js: ciclo F8 completo/resumido/oculto do overlay
      (global OverlayMode), antes do app -->
+<script>
+/* Watchdog de boot (ES5, roda antes de tudo): se o app.js não
+   parsear/rodar neste Chromium (TV webOS antiga) ou o boot passar
+   de 12 s, o diagnóstico abre sozinho com o erro — nunca uma tela
+   parada em "emu 0,00 ms" sem explicação. */
+window.__emuDiagLog = window.__emuDiagLog || [];
+window.__emuBooted = false;
+window.addEventListener('error', function (e) {
+  window.__emuDiagLog.push('[boot] erro JS: ' + (e.message || e.type) +
+    (e.filename ? ' @ ' + String(e.filename).split('/').pop() + ':' + e.lineno : ''));
+});
+window.addEventListener('unhandledrejection', function (e) {
+  window.__emuDiagLog.push('[boot] promise rejeitada: ' +
+    (e.reason && e.reason.message ? e.reason.message : String(e.reason)));
+});
+window.__emuBootWatchdog = setTimeout(function () {
+  if (window.__emuBooted) return;
+  var panel = document.getElementById('diag-panel');
+  var text = document.getElementById('diag-text');
+  var status = document.getElementById('status');
+  var lines = ['Emuladores Zig web — boot NÃO concluiu em 12 s',
+    'userAgent: ' + navigator.userAgent,
+    'crossOriginIsolated: ' + !!window.crossOriginIsolated +
+      ' · SharedArrayBuffer: ' + (typeof SharedArrayBuffer !== 'undefined') +
+      ' · Worker: ' + (typeof Worker !== 'undefined') +
+      ' · serviceWorker: ' + ('serviceWorker' in navigator),
+    'WebAssembly: ' + (typeof WebAssembly !== 'undefined') +
+      ' · WebGPU: ' + !!(navigator.gpu) +
+      ' · AudioWorklet: ' + (typeof AudioWorkletNode !== 'undefined'),
+    '--- log ---'].concat(window.__emuDiagLog);
+  if (text) text.value = lines.join('\n');
+  if (panel) panel.hidden = false;
+  if (status) status.textContent = 'erro: a página não terminou de ' +
+    'iniciar neste aparelho — diagnóstico aberto com o motivo.';
+}, 12000);
+</script>
+<script src="capabilities.js"></script>
 <script src="compat.js"></script>
 <script src="bios-server.js"></script>
 <script src="presenter-selection.js"></script>

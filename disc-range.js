@@ -242,7 +242,13 @@
       headers: { Range: 'bytes=' + offset + '-' + end }
     };
     if (self.controller) fetchOpts.signal = self.controller.signal;
+    /* Timeout por intervalo: Range pendurado (TV/rede) vira erro
+       nomeado em vez de abertura infinita sem quadro. */
+    var timer = self.controller ? setTimeout(function () {
+      try { self.controller.abort(); } catch (e) { /* ok */ }
+    }, 30000) : 0;
     return self.fetchFn(self.url, fetchOpts).then(function (resp) {
+      if (timer) clearTimeout(timer);
       if (resp.status === 200) {
         /* Sem Range: NÃO consome o corpo (seria o arquivo
            inteiro); cancela e declara. */
@@ -291,6 +297,12 @@
         return bytes;
       });
     }).catch(function (e) {
+      if (timer) clearTimeout(timer);
+      if (e && e.name === 'AbortError' && !self.cancelled) {
+        self.stats.errors++;
+        throw new Error('Range ' + offset + '-' + end + ' de ' +
+          self.url + ': timeout de 30 s (rede/TV não respondeu)');
+      }
       if (self.cancelled && e && e.name === 'AbortError') {
         var err = new Error('leitura sob demanda cancelada');
         err.code = 'cancelled';

@@ -692,11 +692,19 @@ async function loadWasmCore(systemName, wasmUrls) {
       }
     }
   };
-  var lastErr = null;
+  var attempts = [];
   for (var i = 0; i < wasmUrls.length; i++) {
+    var name = String(wasmUrls[i]).split('/').pop();
     try {
-      var resp = await fetch(wasmUrls[i]);
-      if (!resp.ok) { lastErr = new Error(wasmUrls[i] + ' -> HTTP ' + resp.status); continue; }
+      var ctl = typeof AbortController !== 'undefined'
+        ? new AbortController() : null;
+      var timer = ctl ? setTimeout(function () { ctl.abort(); }, 45000) : 0;
+      var resp;
+      try {
+        resp = await fetch(wasmUrls[i],
+          ctl ? { signal: ctl.signal } : undefined);
+      } finally { if (timer) clearTimeout(timer); }
+      if (!resp.ok) throw new Error(name + ' -> HTTP ' + resp.status);
       var bytes;
       if (wasmUrls[i].indexOf('.b64') >= 0) {
         if (!self.WebCompat) throw new Error('compat.js ausente p/ decodificar o core');
@@ -704,13 +712,22 @@ async function loadWasmCore(systemName, wasmUrls) {
       } else {
         bytes = await resp.arrayBuffer();
       }
+      if (typeof WebAssembly.validate === 'function' &&
+          !WebAssembly.validate(bytes)) {
+        throw new Error(name + ': WebAssembly.validate recusou ' +
+          '(features acima deste Chromium — ex.: SIMD no webOS antigo)');
+      }
       var result = await WebAssembly.instantiate(bytes, imports);
       var c = makeWasmCore(result.instance, systemName);
-      log('core wasm carregado: ' + wasmUrls[i]);
+      log('core wasm carregado: ' + name + ' (' +
+        Math.round((bytes.byteLength || 0) / 1048576 * 10) / 10 + ' MiB)');
       return c;
-    } catch (e) { lastErr = e; }
+    } catch (e) {
+      attempts.push(name + ': ' + (e && e.message ? e.message : e));
+      log('tentativa de core falhou — ' + attempts[attempts.length - 1]);
+    }
   }
-  throw lastErr || new Error('nenhum wasm tentado');
+  throw new Error(attempts.join(' | ') || 'nenhum wasm tentado');
 }
 
 /* ------------------------------------------------------------------ */
