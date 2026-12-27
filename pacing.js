@@ -75,7 +75,8 @@
     konami: 59.1856,
     galaga: 60.6061,
     umk3: 54.7068,
-    ps2: 59.9401
+    ps2: 59.9401,
+    nds: 59.8261
   };
 
   function validRate(hz) {

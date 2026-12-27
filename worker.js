@@ -49,7 +49,8 @@
  *                   no overlay — nunca mistura dois quadros
  *                   (VRAM/CGRAM desencontrados = magenta/garble).
  *   256      Int32Array entrada[64]: [0] botões P1, [1] eixo X x1000, [2] eixo Y x1000,
- *              [3] botões P2, [4] eixo X P2 x1000, [5] eixo Y P2 x1000
+ *              [3] botões P2, [4] eixo X P2 x1000, [5] eixo Y P2 x1000,
+ *              [6] stylus NDS down, [7] stylus x 0..255, [8] stylus y 0..191
  *   4096     framebuffer RGBA8888, no máximo MAX_W x MAX_H
  *   FB_END   ring de áudio: AUDIO_FRAMES quadros estéreo Float32 intercalados (L,R)
  *   RANGE    disco sob demanda: 256 KiB p/ o intervalo buscado
@@ -99,7 +100,8 @@ var RANGE_BYTES = 256 * 1024; // bloco do core (disc_source/PSP)
 
 var SYSTEM_IDS = {
   nes: 1, snes: 2, megadrive: 3, ps1: 4, n64: 5, saturn: 6, psp: 7,
-  neogeo: 8, capcom: 9, konami: 10, galaga: 11, umk3: 12, ps2: 13
+  neogeo: 8, capcom: 9, konami: 10, galaga: 11, umk3: 12, ps2: 13,
+  nds: 14
 };
 
 var sab = null, header = null, input = null, fbView = null, audioView = null;
@@ -530,8 +532,13 @@ function makeWasmCore(instance, systemName) {
       }
       return { applied: applied, kind: applied ? kind : 0,
         reason: applied || !on ? ''
-          : 'raster GPU pendente neste sistema (próximo: N64; ' +
+          : 'raster GPU pendente neste sistema (fila: NDS/N64/PS2/PSP; ' +
             'SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn prontos)' };
+    },
+    setTouch: function (down, x, y) {
+      if (typeof ex.emu_set_touch === 'function') {
+        ex.emu_set_touch(down ? 1 : 0, x | 0, y | 0);
+      }
     },
     netplay: (typeof Netplay !== 'undefined') ? Netplay.makeWasmNetplayCore(ex) : null,
     /* Roda 1 quadro e copia framebuffer+áudio para o SAB.
@@ -859,6 +866,10 @@ function step() {
             Atomics.wait(header, 15, Atomics.load(header, 15), 50);
             waitedMs += 50;
           }
+        }
+        if (core.setTouch) {
+          core.setTouch(Atomics.load(input, 6) !== 0,
+            Atomics.load(input, 7), Atomics.load(input, 8));
         }
         core.setInput(0, Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000);
         core.setInput(1, Atomics.load(input, 3), Atomics.load(input, 4) / 1000, Atomics.load(input, 5) / 1000);

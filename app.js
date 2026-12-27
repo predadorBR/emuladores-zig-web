@@ -158,14 +158,16 @@ const SAB_BYTES = RANGE_OFFSET + RANGE_BYTES;
 
 const SYSTEM_IDS = {
   nes: 1, snes: 2, megadrive: 3, ps1: 4, n64: 5, saturn: 6, psp: 7,
-  neogeo: 8, capcom: 9, konami: 10, galaga: 11, umk3: 12, ps2: 13
+  neogeo: 8, capcom: 9, konami: 10, galaga: 11, umk3: 12, ps2: 13,
+  nds: 14
 };
 const BIOS_SYSTEMS = ['ps1', 'neogeo', 'saturn', 'ps2'];
 const EXT_SYSTEM = {
   nes: 'nes', smc: 'snes', sfc: 'snes', fig: 'snes',
   md: 'megadrive', gen: 'megadrive', smd: 'megadrive',
   n64: 'n64', z64: 'n64', v64: 'n64',
-  pbp: 'psp', cso: 'psp', elf: 'psp', prx: 'psp'
+  pbp: 'psp', cso: 'psp', elf: 'psp', prx: 'psp',
+  nds: 'nds'
   // .iso/.cue/.bin/.chd/.zip são ambíguos (PS1/Saturn/PS2/arcade):
   // caem no sistema escolhido no seletor, ou ps1 se estiver em Automático.
 };
@@ -186,6 +188,7 @@ const els = {
   btnRaster: $('btn-raster'), btnPresenter: $('btn-presenter'),
   selPresenter: $('sel-presenter'),
   btnAspect: $('btn-aspect'), btnPause: $('btn-pause'),
+  btnNdsLayout: $('btn-nds-layout'),
   panel: $('panel'), touch: $('touch'),
   consoleList: $('console-list'), gamesGrid: $('games-grid'),
   gamesTitle: $('games-title'), gamesCount: $('games-count'),
@@ -303,6 +306,8 @@ const state = {
   activePresenterId: 'canvas2d', // caminho apresentando agora
   autoPresenterId: null,  // escolha automática (capacidade+ms)
   stretch: false,         // false=original (proporção), true=esticado — F10
+  ndsLayout: 'vertical',  // layout das duas telas do NDS (botão; salvo)
+  ndsBottomRect: null,    // retângulo desenhado da tela de baixo (px do palco CSS)
   paused: false,
   gameName: null,
   system: null,
@@ -643,6 +648,47 @@ async function refreshBiosRows() {
 /* Entrada: teclado + gamepad + toque -> bitmask P1 (+ eixos)         */
 /* ================================================================== */
 const inputState = { kb: 0, touch: 0, pad: 0, ax: 0, ay: 0 };
+/* NDS: layout das duas telas + stylus (nds-layout.js). Se o
+   arquivo faltar, fb empilhado apresenta como um quadro só e
+   o stylus fica declarado indisponível (sem fingir). */
+const NL = window.NdsLayout || null;
+const stylus = { down: false, x: 0, y: 0, pointerId: null };
+function releaseStylus() {
+  stylus.down = false;
+  stylus.pointerId = null;
+}
+try {
+  const savedLayout = localStorage.getItem('emu-zig-nds-layout');
+  if (NL && savedLayout) state.ndsLayout = NL.normalizeLayout(savedLayout);
+} catch (e) { /* sem storage: vertical */ }
+function isNdsGame() { return state.system === 'nds'; }
+/* Retângulos das telas no destino (px do canvas): desconta a
+   faixa dos controles touch p/ não cobrirem a tela de baixo. */
+function ndsLayoutRects(dst) {
+  if (!NL) return null;
+  const stageH = els.stage.clientHeight || dst.h;
+  const reserveCss = els.touch.hidden ? 0
+    : Math.min(stageH * 0.28, 210);
+  const reserve = Math.round(reserveCss * dst.h / Math.max(1, stageH));
+  const gap = Math.max(4, Math.round(8 * dst.h / Math.max(1, stageH)));
+  return NL.computeLayout(dst.w, dst.h - reserve, state.ndsLayout, gap);
+}
+function updateNdsLayoutBtn() {
+  if (!els.btnNdsLayout) return;
+  els.btnNdsLayout.hidden = !isNdsGame();
+  els.btnNdsLayout.textContent = 'NDS · ' + state.ndsLayout;
+}
+function cycleNdsLayout() {
+  if (!NL) { setStatus('layout NDS indisponível: nds-layout.js ausente'); return; }
+  const i = NL.LAYOUTS.indexOf(state.ndsLayout);
+  state.ndsLayout = NL.LAYOUTS[(i + 1) % NL.LAYOUTS.length];
+  try { localStorage.setItem('emu-zig-nds-layout', state.ndsLayout); }
+  catch (e) { /* sem storage */ }
+  updateNdsLayoutBtn();
+  repaintLastFrame();
+  setStatus('NDS layout: ' + state.ndsLayout +
+    ' (tela de baixo = touch/stylus)');
+}
 const KEY_BITS = {
   ArrowUp: BIT.up, ArrowDown: BIT.down, ArrowLeft: BIT.left, ArrowRight: BIT.right,
   KeyX: BIT.a, KeyZ: BIT.b, KeyS: BIT.x, KeyA: BIT.y,
@@ -736,6 +782,10 @@ const WGSL = /* wgsl */`
 struct Params {
   srcW: u32, srcH: u32, dstW: u32, dstH: u32,
   rectX: u32, rectY: u32, rectW: u32, rectH: u32,
+  // NDS: segundo retangulo (tela de baixo) + recortes da fonte.
+  // rect2W=0 = um retangulo so (sistemas comuns).
+  rect2X: u32, rect2Y: u32, rect2W: u32, rect2H: u32,
+  srcX: u32, srcY: u32, src2X: u32, src2Y: u32,
 };
 @group(0) @binding(0) var<storage, read> fb: array<u32>;
 @group(0) @binding(1) var outTex: texture_storage_2d<rgba8unorm, write>;
@@ -746,14 +796,28 @@ fn csMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let x = gid.x;
   let y = gid.y;
   if (x >= params.dstW || y >= params.dstH) { return; }
-  if (x < params.rectX || y < params.rectY ||
-      x >= params.rectX + params.rectW || y >= params.rectY + params.rectH) {
+  var rx = params.rectX; var ry = params.rectY;
+  var rw = params.rectW; var rh = params.rectH;
+  var ox = params.srcX; var oy = params.srcY;
+  var sw = params.srcW; var sh = params.srcH;
+  if (params.rect2W > 0u) {
+    // NDS: cada metade do fb empilhado (256x192) no seu retangulo
+    sw = 256u; sh = 192u;
+    if (x >= params.rect2X && y >= params.rect2Y &&
+        x < params.rect2X + params.rect2W &&
+        y < params.rect2Y + params.rect2H) {
+      rx = params.rect2X; ry = params.rect2Y;
+      rw = params.rect2W; rh = params.rect2H;
+      ox = params.src2X; oy = params.src2Y;
+    }
+  }
+  if (x < rx || y < ry || x >= rx + rw || y >= ry + rh) {
     textureStore(outTex, vec2<i32>(i32(x), i32(y)), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     return;
   }
   // nearest de verdade: divisão inteira (floor), sem filtrar
-  let sx = ((x - params.rectX) * params.srcW) / params.rectW;
-  let sy = ((y - params.rectY) * params.srcH) / params.rectH;
+  let sx = ox + ((x - rx) * sw) / rw;
+  let sy = oy + ((y - ry) * sh) / rh;
   let packed = fb[sy * params.srcW + sx]; // RGBA8888 little-endian: R nos bits baixos
   let r = f32(packed & 0xffu) / 255.0;
   let g = f32((packed >> 8u) & 0xffu) / 255.0;
@@ -817,7 +881,7 @@ const webgpuPresenter = {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     });
     this.uniformBuffer = this.device.createBuffer({
-      size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     this.computePipeline = this.device.createComputePipeline({
       layout: 'auto',
@@ -869,7 +933,7 @@ const webgpuPresenter = {
      ms: tempo de GPU do compute via timestamp-query quando há (quadro
      anterior, só o compute); senão tempo de CPU de upload+submit, que
      é um piso — a GPU é assíncrona. O overlay nomeia qual é. */
-  present(fbBytes, w, h, stretch, dstOverride) {
+  present(fbBytes, w, h, stretch, dstOverride, ndsRects) {
     if (this.lost) throw new Error('dispositivo WebGPU perdido');
     const t0 = performance.now();
     const dst = dstOverride || presentationDstSize();
@@ -877,11 +941,15 @@ const webgpuPresenter = {
       this.canvas.width = dst.w;
       this.canvas.height = dst.h;
     }
-    const rect = PS.viewportRect(w, h, dst.w, dst.h, stretch);
+    const rect = ndsRects ? ndsRects.top
+      : PS.viewportRect(w, h, dst.w, dst.h, stretch);
     this.ensureOutTexture(dst.w, dst.h);
     this.device.queue.writeBuffer(this.fbBuffer, 0, fbBytes, 0, w * h * 4);
     this.device.queue.writeBuffer(this.uniformBuffer, 0,
-      new Uint32Array([w, h, dst.w, dst.h, rect.x, rect.y, rect.w, rect.h]));
+      new Uint32Array([w, h, dst.w, dst.h, rect.x, rect.y, rect.w, rect.h,
+        ndsRects ? ndsRects.bottom.x : 0, ndsRects ? ndsRects.bottom.y : 0,
+        ndsRects ? ndsRects.bottom.w : 0, ndsRects ? ndsRects.bottom.h : 0,
+        0, 0, 0, ndsRects ? 192 : 0]));
 
     const encoder = this.device.createCommandEncoder();
     const useQuery = this.querySet && !this.queryBusy;
@@ -940,6 +1008,7 @@ uniform sampler2D uTex;
 uniform ivec2 uSrc;
 uniform ivec2 uDst;
 uniform ivec4 uRect; // x, y, w, h a partir do canto superior esquerdo
+uniform ivec4 uSrcRect; // recorte da fonte (NDS: metade do fb)
 out vec4 outColor;
 void main() {
   ivec2 p = ivec2(int(gl_FragCoord.x), uDst.y - 1 - int(gl_FragCoord.y));
@@ -949,7 +1018,8 @@ void main() {
     return;
   }
   ivec2 q = p - uRect.xy;
-  ivec2 s = ivec2((q.x * uSrc.x) / uRect.z, (q.y * uSrc.y) / uRect.w);
+  ivec2 s = uSrcRect.xy + ivec2((q.x * uSrcRect.z) / uRect.z,
+                                 (q.y * uSrcRect.w) / uRect.w);
   outColor = vec4(texelFetch(uTex, s, 0).rgb, 1.0);
 }
 `;
@@ -967,6 +1037,7 @@ uniform sampler2D uTex;
 uniform vec2 uSrc;
 uniform vec2 uDst;
 uniform vec4 uRect; // x, y, w, h a partir do canto superior esquerdo
+uniform vec4 uSrcRect; // recorte da fonte (NDS: metade do fb)
 void main() {
   vec2 p = vec2(floor(gl_FragCoord.x), uDst.y - 1.0 - floor(gl_FragCoord.y));
   if (p.x < uRect.x || p.y < uRect.y ||
@@ -975,7 +1046,8 @@ void main() {
     return;
   }
   vec2 q = p - uRect.xy;
-  vec2 s = min(floor(q * uSrc / uRect.zw), uSrc - 1.0);
+  vec2 s = uSrcRect.xy + min(floor(q * uSrcRect.zw / uRect.zw),
+                             uSrcRect.zw - 1.0);
   gl_FragColor = vec4(texture2D(uTex, (s + 0.5) / uSrc).rgb, 1.0);
 }
 `;
@@ -1038,7 +1110,8 @@ function makeWebGLPresenter(version, canvas) {
         tex: gl.getUniformLocation(program, 'uTex'),
         src: gl.getUniformLocation(program, 'uSrc'),
         dst: gl.getUniformLocation(program, 'uDst'),
-        rect: gl.getUniformLocation(program, 'uRect')
+        rect: gl.getUniformLocation(program, 'uRect'),
+        srcRect: gl.getUniformLocation(program, 'uSrcRect')
       };
 
       // triângulo de tela cheia, montado uma vez
@@ -1070,7 +1143,7 @@ function makeWebGLPresenter(version, canvas) {
     /* ms: tempo de CPU de upload (texSubImage2D) + draw call. A GPU
        termina assíncrona; o ms comparável entre caminhos é o da
        bancada (com gl.finish), nomeado no overlay. */
-    present(fbBytes, w, h, stretch, dstOverride) {
+    present(fbBytes, w, h, stretch, dstOverride, ndsRects) {
       const gl = this.gl;
       if (gl.isContextLost()) throw new Error('contexto ' + this.label + ' perdido');
       const t0 = performance.now();
@@ -1083,7 +1156,6 @@ function makeWebGLPresenter(version, canvas) {
         this.canvas.width = dst.w;
         this.canvas.height = dst.h;
       }
-      const rect = PS.viewportRect(w, h, dst.w, dst.h, stretch);
       gl.viewport(0, 0, dst.w, dst.h);
       gl.useProgram(this.program);
       gl.activeTexture(gl.TEXTURE0);
@@ -1099,18 +1171,32 @@ function makeWebGLPresenter(version, canvas) {
           gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       }
       gl.uniform1i(this.uniforms.tex, 0);
-      if (version === 2) {
-        gl.uniform2i(this.uniforms.src, w, h);
-        gl.uniform2i(this.uniforms.dst, dst.w, dst.h);
-        gl.uniform4i(this.uniforms.rect, rect.x, rect.y, rect.w, rect.h);
-      } else {
-        gl.uniform2f(this.uniforms.src, w, h);
-        gl.uniform2f(this.uniforms.dst, dst.w, dst.h);
-        gl.uniform4f(this.uniforms.rect, rect.x, rect.y, rect.w, rect.h);
-      }
       gl.clearColor(0, 0, 0, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      // Um draw comum, ou dois recortes (NDS: metades do fb).
+      const draws = ndsRects
+        ? [{ rect: ndsRects.top, src: [0, 0, 256, 192] },
+           { rect: ndsRects.bottom, src: [0, 192, 256, 192] }]
+        : [{ rect: PS.viewportRect(w, h, dst.w, dst.h, stretch),
+             src: [0, 0, w, h] }];
+      for (const d of draws) {
+        if (version === 2) {
+          gl.uniform2i(this.uniforms.src, w, h);
+          gl.uniform2i(this.uniforms.dst, dst.w, dst.h);
+          gl.uniform4i(this.uniforms.rect, d.rect.x, d.rect.y,
+            d.rect.w, d.rect.h);
+          if (this.uniforms.srcRect) gl.uniform4i(
+            this.uniforms.srcRect, d.src[0], d.src[1], d.src[2], d.src[3]);
+        } else {
+          gl.uniform2f(this.uniforms.src, w, h);
+          gl.uniform2f(this.uniforms.dst, dst.w, dst.h);
+          gl.uniform4f(this.uniforms.rect, d.rect.x, d.rect.y,
+            d.rect.w, d.rect.h);
+          if (this.uniforms.srcRect) gl.uniform4f(
+            this.uniforms.srcRect, d.src[0], d.src[1], d.src[2], d.src[3]);
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
       if (!this.checkedOnce) {
         this.checkedOnce = true;
         const err = gl.getError();
@@ -1143,7 +1229,7 @@ const canvas2dPresenter = {
       if (this.ok) handlePresenterLost(this.id, 'contexto Canvas2D perdido');
     });
   },
-  present(fbBytes, w, h, stretch, dstOverride) {
+  present(fbBytes, w, h, stretch, dstOverride, ndsRects) {
     if (this.ctx.isContextLost && this.ctx.isContextLost()) {
       throw new Error('contexto Canvas2D perdido');
     }
@@ -1164,8 +1250,15 @@ const canvas2dPresenter = {
     ctx.imageSmoothingEnabled = false;
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, dst.w, dst.h);
-    const rect = PS.viewportRect(w, h, dst.w, dst.h, stretch);
-    ctx.drawImage(this.off, rect.x, rect.y, rect.w, rect.h);
+    if (ndsRects) {
+      for (const [half, r] of [[0, ndsRects.top], [1, ndsRects.bottom]]) {
+        ctx.drawImage(this.off, 0, half * 192, 256, 192,
+          r.x, r.y, r.w, r.h);
+      }
+    } else {
+      const rect = PS.viewportRect(w, h, dst.w, dst.h, stretch);
+      ctx.drawImage(this.off, rect.x, rect.y, rect.w, rect.h);
+    }
     return { ms: performance.now() - t0, kind: 'CPU' };
   },
   /* Só na bancada: ler 1 pixel força a rasterização a terminar,
@@ -1573,7 +1666,20 @@ function presentFrameInner(fbBytes, w, h) {
       continue;
     }
     try {
-      return p.present(fbBytes, w, h, state.stretch);
+      let ndsRects = null;
+      if (isNdsGame() && w === 256 && h === 384 && NL) {
+        const dst = presentationDstSize();
+        ndsRects = ndsLayoutRects(dst);
+        // Retângulo desenhado em px CSS do palco p/ o stylus.
+        const sx = (els.stage.clientWidth || dst.w) / dst.w;
+        const sy = (els.stage.clientHeight || dst.h) / dst.h;
+        const b = ndsRects.bottom;
+        state.ndsBottomRect = { x: b.x * sx, y: b.y * sy,
+          w: b.w * sx, h: b.h * sy };
+      } else {
+        state.ndsBottomRect = null;
+      }
+      return p.present(fbBytes, w, h, state.stretch, null, ndsRects);
     } catch (e) {
       handlePresenterLost(p.id, e && e.message ? e.message : String(e));
     }
@@ -1990,6 +2096,9 @@ const singleHost = {
   },
   runFrame(buttons, ax, ay) {
     if (!this.core) return null;
+    if (this.core.setTouch) {
+      this.core.setTouch(stylus.down, stylus.x, stylus.y);
+    }
     this.core.setInput(0, buttons, ax, ay);
     return this.core.runFrame();
   }
@@ -2495,6 +2604,11 @@ function makeWasmCoreHere(instance, system, host) {
           : GR.coreRefusedReason(
               { kind: rasterKindForSystem(system), system }) };
     },
+    setTouch(down, x, y) {
+      if (typeof ex.emu_set_touch === 'function') {
+        ex.emu_set_touch(down ? 1 : 0, x | 0, y | 0);
+      }
+    },
     netplay: window.Netplay ? window.Netplay.makeWasmNetplayCore(ex) : null,
     /* Refresh do sistema (NTSC/PAL/placa) p/ o pacing; sem o
        export, pacing.js cai na tabela do sistema. */
@@ -2807,6 +2921,10 @@ const workerHost = {
     Atomics.store(this.input, 0, buttons);
     Atomics.store(this.input, 1, Math.round(ax * 1000));
     Atomics.store(this.input, 2, Math.round(ay * 1000));
+    // [6..8] stylus do NDS (contrato em worker.js)
+    Atomics.store(this.input, 6, stylus.down ? 1 : 0);
+    Atomics.store(this.input, 7, stylus.x | 0);
+    Atomics.store(this.input, 8, stylus.y | 0);
   },
   /* Se há quadro novo, copia p/ staging comum e devolve tempos;
      senão null (o canvas segura o quadro anterior). Quadro de
@@ -3050,6 +3168,7 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
   }
   state.gameName = name;
   state.system = system;
+  updateNdsLayoutBtn();
   if (!opts.temporary) recordRecent(name, system);
   else state.currentRom = null; // temporário não aponta p/ catálogo/Recentes
   // Metadados p/ netplay SNES/NES: SHA-256 + bytes só em memória
@@ -3212,7 +3331,8 @@ const CATALOG_PLATFORMS = [
   ['ps2', 'PS2', 'ps2', true],
   ['saturn', 'SATURN', 'saturn', true],
   ['n64', 'N64', 'n64', true],
-  ['megadrive', 'MEGA DRIVE', 'megadriver', true]
+  ['megadrive', 'MEGA DRIVE', 'megadriver', true],
+  ['nds', 'NDS', 'nds', true]
 ];
 const catalog = {
   games: [],          // {id,name,rom,maxPlayers,core,system}
@@ -3334,7 +3454,7 @@ function renderCatalog() {
     const chip = document.createElement('span');
     chip.className = 'g-chip';
     chip.textContent = platformLabel(g.system) +
-      (['n64', 'saturn', 'psp', 'ps2', 'ps1'].includes(g.system)
+      (['n64', 'saturn', 'psp', 'ps2', 'ps1', 'nds'].includes(g.system)
         ? ' · interpretador na web' : '');
     const name = document.createElement('span');
     name.className = 'g-name';
@@ -3738,6 +3858,10 @@ function updateOverlay(now) {
     ' · display ' + (state.displayHz ? state.displayHz + ' Hz' : '— Hz') +
     (state.droppedFrames ? ' · atraso descartado ' + state.droppedFrames + ' quadro(s)' : '') +
     ' · ' + (state.fbW ? state.fbW + 'x' + state.fbH : '—') +
+    (isNdsGame()
+      ? ' · NDS ' + state.ndsLayout + ' · stylus ' +
+        (stylus.down ? stylus.x + ',' + stylus.y : 'solto')
+      : '') +
     ' · ' + (state.stretch ? 'esticado' : 'original') + ' nearest' +
     (state.paused ? ' · PAUSADO' : '') +
     ' · ' + core + '\n' +
@@ -4043,6 +4167,9 @@ function wireUi() {
   els.selPresenter.addEventListener('change', () =>
     setPresenterAxis(els.selPresenter.value));
   els.btnAspect.addEventListener('click', toggleAspect);
+  if (els.btnNdsLayout) {
+    els.btnNdsLayout.addEventListener('click', cycleNdsLayout);
+  }
   $('btn-full').addEventListener('click', toggleFullscreen);
   els.btnPause.addEventListener('click', togglePause);
   $('btn-touch').addEventListener('click', () => { els.touch.hidden = !els.touch.hidden; });
@@ -4137,9 +4264,42 @@ function wireUi() {
     const bit = KEY_BITS[e.code];
     if (bit !== undefined) inputState.kb &= ~(1 << bit);
   });
-  window.addEventListener('blur', () => { inputState.kb = 0; inputState.touch = 0; });
+  window.addEventListener('blur', () => {
+    inputState.kb = 0; inputState.touch = 0; releaseStylus();
+  });
   window.addEventListener('gamepadconnected', (e) =>
     setStatus('gamepad conectado: ' + e.gamepad.id));
+
+  /* Stylus do NDS: pointer sobre a tela de baixo desenhada.
+     Controles touch têm pointer-events próprios e consomem
+     antes; aqui só chega o que cai no palco. Fora do
+     retângulo = soltou (sem grudar na borda). */
+  function stylusPoint(e) {
+    if (!isNdsGame() || !NL || !state.ndsBottomRect) return null;
+    const r = els.stage.getBoundingClientRect();
+    return NL.pointToTouch(e.clientX - r.left, e.clientY - r.top,
+      state.ndsBottomRect);
+  }
+  els.stage.addEventListener('pointerdown', (e) => {
+    if (stylus.pointerId !== null) return;
+    const t = stylusPoint(e);
+    if (!t) return;
+    stylus.pointerId = e.pointerId;
+    stylus.down = true; stylus.x = t.x; stylus.y = t.y;
+    try { els.stage.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+  els.stage.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== stylus.pointerId) return;
+    const t = stylusPoint(e);
+    if (t) { stylus.down = true; stylus.x = t.x; stylus.y = t.y; }
+    else stylus.down = false;
+  });
+  const endStylus = (e) => {
+    if (e.pointerId !== stylus.pointerId) return;
+    releaseStylus();
+  };
+  els.stage.addEventListener('pointerup', endStylus);
+  els.stage.addEventListener('pointercancel', endStylus);
 
   for (const btn of els.touch.querySelectorAll('button[data-bit]')) {
     const bit = Number(btn.dataset.bit);

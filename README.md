@@ -3,21 +3,26 @@
 Versão web compilada dos Emuladores Zig, publicada no GitHub Pages:
 **https://predadorbr.github.io/emuladores-zig-web/**
 
-Fechamento 2026-12-26: raster GPU web PS1 (kind 9) e Saturn
-(kind 10) no F9, teclas A/X invertidas nos arcades, disco sob
-demanda por HTTP Range (PSP/PS1/Saturn/PS2, sem baixar o arquivo
-inteiro da biblioteca), tarja do Metal Slug corrigida, Konami
-F9 sem fechar, overlay emu + render + apres = total.
+Fechamento 2026-12-27: **Nintendo DS (NDS)** na web — duas telas
+(layout vertical/horizontal/cima grande/baixo grande), stylus por
+mouse/toque na tela de baixo, boot direto sem BIOS, catálogo do
+servidor com `roms/nds/` (core `nds`); raster GPU web PS1 (kind 9)
+e Saturn (kind 10) no F9, teclas A/X invertidas nos arcades, disco
+sob demanda por HTTP Range (PSP/PS1/Saturn/PS2, sem baixar o arquivo
+inteiro da biblioteca), overlay emu + render + apres = total.
+Correções SNES/Top Gear do core também entram neste wasm.
 
 - Biblioteca de jogos por console (catálogo sob demanda de
   `https://jogos.centralnetpi.com.br/games.json`), busca, botão
   **Abrir arquivo…** e arrastar-e-soltar.
 - F9 CPU/GPU, Shift+F9 apresentação
   (Canvas2D→WebGL1→WebGL2→WebGPU), F8 overlay, F10
-  original/esticado nearest, F11 tela cheia.
-- Sistemas: NES, SNES, Mega Drive, PS1, N64, Saturn, PSP, PS2 e
-  arcades NeoGeo/Capcom/Konami/Galaga/UMK3 — interpretador na web
-  (sem JIT nativo); Saturn/PS2 pedem BIOS apontada uma vez pelo usuário.
+  original/esticado nearest (no NDS, F10 troca o layout das
+  telas), F11 tela cheia.
+- Sistemas: NES, SNES, Mega Drive, PS1, N64, Saturn, PSP, PS2,
+  NDS e arcades NeoGeo/Capcom/Konami/Galaga/UMK3 — interpretador
+  na web (sem JIT nativo); Saturn/PS2 pedem BIOS apontada uma vez
+  pelo usuário. NDS sem netplay/save state nesta etapa.
 
 Este repositório contém **só o web compilado** (HTML/CSS/JS + core
 wasm em gzip+base64, decodificado no navegador). Nenhum jogo ou

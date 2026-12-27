@@ -216,7 +216,8 @@
   var RASTER_QUEUE = [
     { id: 'n64', label: 'N64' },
     { id: 'ps2', label: 'PS2' },
-    { id: 'psp', label: 'PSP' }
+    { id: 'psp', label: 'PSP' },
+    { id: 'nds', label: 'NDS' } // kind 11 reservado; F9 declara CPU wasm
   ];
   function readyText() { return RASTER_READY.join('/'); }
   function queueText() {
@@ -248,7 +249,7 @@
       buffers: [
         { name: 'vram', bytes: 65536 },
         { name: 'oam', bytes: 544 },
-        { name: 'cgram', bytes: 512 },
+        { name: 'cgram', bytesPerLine: 512 }, // paleta por linha (HDMA)
         { name: 'states', bytesPerLine: 128 } // height * 128
       ]
     },
@@ -834,7 +835,7 @@ struct FrameInfo {
 @group(0) @binding(5) var<uniform> frame: FrameInfo;
 
 var<workgroup> sh_oam: array<u32, 136>;
-var<workgroup> sh_cgram: array<u32, 128>;
+var<workgroup> sh_cgram: array<array<u32, 128>, 4>;
 var<workgroup> sh_state: array<array<u32, 21>, 4>;
 var<workgroup> sh_par: array<array<u32, 10>, 4>;
 var<workgroup> sh_spr_count: array<i32, 4>;
@@ -849,7 +850,7 @@ fn oamByte(i: u32) -> u32 {
   return (sh_oam[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
 }
 fn cgramWord(i: u32) -> u32 {
-  return (sh_cgram[(i & 0xFFu) >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu;
+  return (sh_cgram[spr_line][(i & 0xFFu) >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu;
 }
 
 fn W(i: u32) -> u32 { return sh_state[spr_line][i]; }
@@ -1383,7 +1384,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
   let tid = lid.y * 64u + lid.x;
   spr_line = lid.y;
   if (tid < 136u) { sh_oam[tid] = oam[tid]; }
-  if (tid < 128u) { sh_cgram[tid] = cgram[tid]; }
+  { // paleta por linha: 4 fatias de 128 palavras, 256 threads x2
+    let cg_line = wg.y * 4u + (tid >> 6u);
+    let cg_idx = tid & 63u;
+    sh_cgram[tid >> 6u][cg_idx] =
+      select(0u, cgram[cg_line * 128u + cg_idx], cg_line < frame.height);
+    sh_cgram[tid >> 6u][cg_idx + 64u] =
+      select(0u, cgram[cg_line * 128u + cg_idx + 64u], cg_line < frame.height);
+  }
   if (tid < 128u && (tid & 31u) < 21u) {
     let line = wg.y * 4u + (tid >> 5u);
     sh_state[tid >> 5u][tid & 31u] =
@@ -4030,7 +4038,7 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       });
     }
-    this.snesBuffers = [stateBuf(65536), stateBuf(544), stateBuf(512),
+    this.snesBuffers = [stateBuf(65536), stateBuf(544), stateBuf(240 * 512),
                         stateBuf(240 * 128)];
     this.snesUniform = d.createBuffer({
       size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
