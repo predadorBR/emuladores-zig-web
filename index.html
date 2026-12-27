@@ -16,7 +16,7 @@
   <button id="btn-library" type="button" title="Mostrar a biblioteca de jogos do servidor">🎮 Biblioteca</button>
   <button id="btn-open" type="button" title="Abrir jogo do seu aparelho (ou arraste o arquivo para a janela)">📂 Abrir arquivo…</button>
   <input id="file-game" type="file" hidden
-    accept=".nds,.nes,.smc,.sfc,.fig,.md,.gen,.smd,.sms,.gg,.pce,.n64,.z64,.v64,.gb,.gbc,.gba,.iso,.cue,.bin,.chd,.pbp,.cso,.elf,.prx,.img,.zip,.7z,.rom,.a26,.lnx,.ws,.wsc,.ngp,.ngc">
+    accept=".nds,.nes,.smc,.sfc,.fig,.md,.gen,.smd,.sms,.gg,.pce,.n64,.z64,.v64,.gb,.gbc,.gba,.iso,.cue,.bin,.chd,.pbp,.cso,.elf,.prx,.img,.zip,.7z,.rom,.a26,.lnx,.ws,.wsc,.ngp,.ngc,.gcm,.dol">
 
   <label class="sys-label" for="sel-system">Sistema</label>
   <select id="sel-system" title="Automático detecta pela extensão; troque se o arquivo for ambíguo (.bin/.iso/.zip)">
@@ -35,6 +35,7 @@
     <option value="umk3">UMK3</option>
     <option value="ps2">PS2</option>
     <option value="nds">NDS</option>
+    <option value="gamecube">GameCube</option>
   </select>
 
   <span class="sep" aria-hidden="true"></span>
@@ -60,6 +61,9 @@
   </select>
   <button id="btn-aspect" type="button" title="F10 — alterna original (proporção) / esticado, sempre nearest">F10 · Original</button>
   <button id="btn-nds-layout" type="button" hidden title="NDS: layout das duas telas (vertical → horizontal → cima grande → baixo grande); a tela de baixo é touch/stylus">NDS · vertical</button>
+  <button id="btn-nds-save-export" type="button" hidden title="NDS: baixar o save (.sav) do jogo aberto — o save também fica guardado neste navegador (OPFS/IndexedDB) e volta ao reabrir o mesmo jogo">Save ↓</button>
+  <button id="btn-nds-save-import" type="button" hidden title="NDS: importar um .sav p/ o jogo aberto (normaliza p/ o chip do jogo, reinicia com ele e guarda no navegador; o anterior fica em backup)">Save ↑</button>
+  <input id="file-nds-save" type="file" hidden accept=".sav,.dsv,.bin">
   <button id="btn-full" type="button" title="F11 — tela cheia">F11 · Tela cheia</button>
   <button id="btn-pause" type="button" title="Pausar/retomar a emulação">⏸ Pausar</button>
   <button id="btn-touch" type="button" title="Mostrar/ocultar controles de toque">🎮 Toque</button>
@@ -465,6 +469,7 @@ window.__emuBootWatchdog = setTimeout(function () {
 <script src="pacing.js"></script>
 <script src="overlay-mode.js"></script>
 <script src="nds-layout.js"></script>
+<script src="nds-save.js"></script>
 <script src="netplay.js"></script>
 <script src="disc-classify.js"></script>
 <script src="disc-range.js"></script>

@@ -118,6 +118,26 @@
     return rootHasPsp(rootBytes);
   }
 
+  /* Disco de GameCube pelo conteudo: magic 0xC2339F3D em 0x1C
+     (big-endian). Disco de Wii (0x5D1C9EA3 em 0x18) nao e GC. */
+  function isGameCubeDisc(bytesIn) {
+    var b = asBytes(bytesIn);
+    if (!b || b.length < 0x20) return false;
+    var wii = ((b[0x18] << 24) | (b[0x19] << 16) | (b[0x1A] << 8) | b[0x1B]) >>> 0;
+    if (wii === 0x5D1C9EA3) return false;
+    var magic = ((b[0x1C] << 24) | (b[0x1D] << 16) | (b[0x1E] << 8) | b[0x1F]) >>> 0;
+    return magic === 0xC2339F3D;
+  }
+  function isWiiDisc(bytesIn) {
+    var b = asBytes(bytesIn);
+    if (!b || b.length < 0x20) return false;
+    return (((b[0x18] << 24) | (b[0x19] << 16) | (b[0x1A] << 8) | b[0x1B]) >>> 0) === 0x5D1C9EA3;
+  }
+  async function probeGameCubeDisc(readRange) {
+    var head = asBytes(await readRange(0, 0x20));
+    return isGameCubeDisc(head);
+  }
+
   var api = {
     SECTOR: SECTOR,
     PVD_OFFSET: PVD_OFFSET,
@@ -127,7 +147,10 @@
     isPspIso: isPspIso,
     isPspMagic: isPspMagic,
     isPspImage: isPspImage,
-    probePspImage: probePspImage
+    probePspImage: probePspImage,
+    isGameCubeDisc: isGameCubeDisc,
+    isWiiDisc: isWiiDisc,
+    probeGameCubeDisc: probeGameCubeDisc
   };
   if (typeof module !== 'undefined' && module.exports)
     module.exports = api;

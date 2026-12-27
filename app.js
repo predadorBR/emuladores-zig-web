@@ -161,14 +161,14 @@ const SAB_BYTES = RANGE_OFFSET + RANGE_BYTES;
 const SYSTEM_IDS = {
   nes: 1, snes: 2, megadrive: 3, ps1: 4, n64: 5, saturn: 6, psp: 7,
   neogeo: 8, capcom: 9, konami: 10, galaga: 11, umk3: 12, ps2: 13,
-  nds: 14
+  nds: 14, gamecube: 15
 };
 const BIOS_SYSTEMS = ['ps1', 'neogeo', 'saturn', 'ps2'];
 const EXT_SYSTEM = {
   nes: 'nes', smc: 'snes', sfc: 'snes', fig: 'snes',
   md: 'megadrive', gen: 'megadrive', smd: 'megadrive',
   n64: 'n64', z64: 'n64', v64: 'n64',
-  nds: 'nds'
+  nds: 'nds', gcm: 'gamecube', dol: 'gamecube'
   // Disco (.iso/.cue/.bin/.cso/.pbp/.elf/.prx/.zip) NÃO se
   // classifica por extensão nem pasta: PSP é pelo conteúdo
   // (disc-classify.js: ISO9660 PSP_GAME/UMD_DATA.BIN, magic
@@ -193,6 +193,9 @@ const els = {
   selPresenter: $('sel-presenter'),
   btnAspect: $('btn-aspect'), btnPause: $('btn-pause'),
   btnNdsLayout: $('btn-nds-layout'),
+  btnNdsSaveExport: $('btn-nds-save-export'),
+  btnNdsSaveImport: $('btn-nds-save-import'),
+  fileNdsSave: $('file-nds-save'),
   panel: $('panel'), touch: $('touch'),
   consoleList: $('console-list'), gamesGrid: $('games-grid'),
   gamesTitle: $('games-title'), gamesCount: $('games-count'),
@@ -664,6 +667,267 @@ async function refreshBiosRows() {
   }
 }
 
+
+/* ================================================================== */
+/* Save NDS persistente (nds-save.js): OPFS/IndexedDB, chave          */
+/* codigo+titulo+sha256 da ROM, tamanho exato do chip que o core      */
+/* expõe (saveSlice variável — nunca assumir 256 KiB). O save         */
+/* guardado vai ao core ANTES do emu_open (emu_set_pending_save;      */
+/* core normaliza + loadSave + reset antes do 1o quadro). Dirty do    */
+/* core (~300 quadros) agenda gravação com debounce; pausar,          */
+/* esconder a aba, trocar de jogo e exportar forçam. Jogo             */
+/* temporário de netplay e disco sob demanda não persistem.           */
+/* ================================================================== */
+const NS = window.NdsSave || null;
+const ndsSaveStore = NS ? NS.createStore() : null;
+let ndsSaveSession = null;
+const ndsSavePending = new Map();
+let ndsSaveSeq = 0;
+function ndsSaveRequest(type, fields, transfer) {
+  return new Promise((resolve, reject) => {
+    if (!workerHost.worker) { reject(new Error('worker indisponível')); return; }
+    const id = ++ndsSaveSeq;
+    ndsSavePending.set(id, { resolve, reject });
+    workerHost.worker.postMessage(Object.assign({ type, id }, fields || {}),
+      transfer || []);
+    setTimeout(() => {
+      if (ndsSavePending.delete(id))
+        reject(new Error('worker não respondeu (' + type + ')'));
+    }, 15000);
+  });
+}
+function ndsSaveHashKey(snap) { return snap.hashHi + ':' + snap.hashLo; }
+async function prepareNdsSave(gameBuffer, system, opts) {
+  if (!NS || !ndsSaveStore || system !== 'nds' || opts.disc ||
+      opts.temporary) return null;
+  const view = new Uint8Array(gameBuffer);
+  const sha256 = opts.sha256 || await NS.sha256Hex(view);
+  const key = NS.saveKey(view, sha256);
+  const rec = await ndsSaveStore.get(key);
+  const storedBytes = rec && rec.bytes ? rec.bytes : null;
+  const blocked = !!(storedBytes &&
+    storedBytes.length > NS.MAX_SAVE_BYTES);
+  const session = {
+    key, exportName: NS.exportName(view), blocked,
+    storedBytes, backupPromise: null, lastHash: null,
+    persistChain: Promise.resolve(), retryTimer: null,
+    dirtyPosted: false, saveInfo: null, debouncer: null
+  };
+  session.debouncer = NS.createDebouncer({
+    onFlush: () => { persistNdsSave('debounce'); }
+  });
+  if (blocked) {
+    diagLog('save NDS guardado grande demais (' + storedBytes.length +
+      ' bytes): não carregado e não será sobrescrito nesta sessão; ' +
+      'importe um .sav válido p/ substituir (com backup)');
+  }
+  return { session, saveBytes: blocked ? null : storedBytes };
+}
+function activateNdsSaveSession(session, saveInfo) {
+  if (ndsSaveSession && ndsSaveSession !== session) {
+    ndsSaveSession.debouncer.cancel();
+    if (ndsSaveSession.retryTimer)
+      clearTimeout(ndsSaveSession.retryTimer);
+  }
+  ndsSaveSession = session || null;
+  updateNdsLayoutBtn();
+  if (!session) return;
+  session.saveInfo = saveInfo || null;
+  if (!saveInfo) {
+    session.blocked = true;
+    diagLog('save NDS: core sem exports de save (wasm antigo ou ' +
+      'demonstração) — persistência indisponível nesta sessão, ' +
+      'sem fingir que gravou');
+    setStatus('aviso: save NDS não persiste com este core ' +
+      '(wasm antigo/demonstração)', true);
+    return;
+  }
+  if (session.storedBytes && session.storedBytes.length &&
+      !saveInfo.loaded) {
+    session.blocked = true;
+    diagLog('save NDS guardado não foi carregado pelo core: ' +
+      'gravação bloqueada p/ não sobrescrever o guardado');
+    setStatus('aviso: save NDS guardado não carregou — não será ' +
+      'sobrescrito; exporte/importe p/ resolver', true);
+  }
+  if (saveInfo.extra && session.storedBytes) {
+    const original = session.storedBytes;
+    session.storedBytes = null;
+    session.backupPromise = ndsSaveStore.backup(session.key, original)
+      .then((bakKey) => diagLog('save NDS: cauda com dado além do ' +
+        'chip (' + saveInfo.sourceLen + ' -> ' + saveInfo.len +
+        ' bytes); original preservado em ' + bakKey))
+      .catch((e) => {
+        session.blocked = true;
+        diagLog('save NDS: backup da cauda falhou: ' + e.message +
+          ' — gravação bloqueada p/ não encolher o original');
+        setStatus('aviso: backup do save NDS falhou — gravação ' +
+          'bloqueada p/ não perder a cauda; exporte/importe', true);
+      });
+  }
+  session.storedBytes = null;
+  diagLog('save NDS: ' + (saveInfo.loaded
+      ? 'carregado (' + saveInfo.sourceLen + ' bytes guardados)'
+      : 'novo') + ' · chip ' + saveInfo.len + ' bytes · chave ' +
+    session.key + ' · store ' +
+    (ndsSaveStore.backend || 'idb').toUpperCase());
+}
+async function readCurrentNdsSave() {
+  if (state.threadMode === 'worker') {
+    const snap = await ndsSaveRequest('nds-save-read');
+    return { bytes: new Uint8Array(snap.bytes), hashLo: snap.hashLo,
+             hashHi: snap.hashHi, len: snap.len };
+  }
+  if (!singleHost.core || !singleHost.core.readSave)
+    throw new Error('core single-thread sem leitura de save');
+  const snap = singleHost.core.readSave();
+  if (!snap) throw new Error('sem save NDS no core');
+  return snap;
+}
+function markNdsSaveSaved(snap) {
+  if (state.threadMode === 'worker' && workerHost.worker) {
+    workerHost.worker.postMessage({ type: 'nds-save-saved',
+      hashLo: snap.hashLo, hashHi: snap.hashHi });
+  } else if (singleHost.core && singleHost.core.markSaveSaved) {
+    singleHost.core.markSaveSaved(snap.hashLo, snap.hashHi);
+  }
+}
+function persistNdsSave(reason) {
+  const session = ndsSaveSession;
+  if (!session || session.blocked || !ndsSaveStore)
+    return Promise.resolve(false);
+  session.persistChain = session.persistChain.then(async () => {
+    if (ndsSaveSession !== session) return false;
+    try {
+      if (session.backupPromise) await session.backupPromise;
+      const snap = await readCurrentNdsSave();
+      const hash = ndsSaveHashKey(snap);
+      if (hash !== session.lastHash) {
+        await ndsSaveStore.set(session.key, snap.bytes, {
+          name: session.exportName, size: snap.bytes.length,
+          savedAt: Date.now(), reason: reason || ''
+        });
+        session.lastHash = hash;
+        diagLog('save NDS gravado (' + snap.bytes.length +
+          ' bytes, ' + (reason || 'auto') + ', ' +
+          (ndsSaveStore.backend || 'idb').toUpperCase() + ')');
+      }
+      markNdsSaveSaved(snap);
+      session.dirtyPosted = false;
+      if (session.retryTimer) {
+        clearTimeout(session.retryTimer);
+        session.retryTimer = null;
+      }
+      return true;
+    } catch (e) {
+      diagLog('save NDS não gravou (' + (reason || 'auto') + '): ' +
+        e.message + ' — nova tentativa em 15 s e ao pausar/esconder');
+      setStatus('aviso: save NDS não gravou (' + e.message +
+        ') — tentando de novo; exporte o .sav p/ garantir', true);
+      session.dirtyPosted = false;
+      if (!session.retryTimer) {
+        session.retryTimer = setTimeout(() => {
+          session.retryTimer = null;
+          if (ndsSaveSession === session) persistNdsSave('retry');
+        }, 15000);
+      }
+      return false;
+    }
+  });
+  return session.persistChain;
+}
+function flushNdsSaveNow(reason) {
+  const session = ndsSaveSession;
+  if (!session) return Promise.resolve(false);
+  session.debouncer.cancel();
+  return persistNdsSave(reason || 'flush');
+}
+function noteNdsSaveDirty() {
+  const session = ndsSaveSession;
+  if (!session || session.blocked || session.dirtyPosted) return;
+  session.dirtyPosted = true;
+  session.debouncer.schedule();
+}
+async function exportNdsSave() {
+  if (!isNdsGame() || !ndsSaveSession) {
+    setStatus('exportar save: abra um jogo NDS primeiro', true);
+    return;
+  }
+  try {
+    await flushNdsSaveNow('exportar');
+    const snap = await readCurrentNdsSave();
+    const blob = new Blob([snap.bytes],
+      { type: 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = ndsSaveSession.exportName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    setStatus('save NDS exportado: ' + ndsSaveSession.exportName +
+      ' (' + snap.bytes.length + ' bytes)');
+  } catch (e) {
+    diagLog('exportar save NDS falhou: ' + e.message);
+    setStatus('erro ao exportar save NDS: ' + e.message, true);
+  }
+}
+async function importNdsSaveFile(file) {
+  if (!file) return;
+  const session = ndsSaveSession;
+  if (!isNdsGame() || !session || !NS) {
+    setStatus('importar save: abra um jogo NDS primeiro', true);
+    return;
+  }
+  try {
+    const bytes = COMPAT ? await COMPAT.readBlobBytes(file)
+      : new Uint8Array(await file.arrayBuffer());
+    const verdict = NS.validateImport(bytes);
+    if (!verdict.ok) throw new Error(verdict.reason);
+    session.debouncer.cancel();
+    await session.persistChain; // import não corre com gravação velha
+    /* Backup do guardado atual antes de substituir (import é
+       explícito, mas não destrói o anterior sem cópia). */
+    const rec = await ndsSaveStore.get(session.key);
+    if (rec && rec.bytes && rec.bytes.length) {
+      const bakKey = session.key + '.bak-import-' + Date.now();
+      await ndsSaveStore.set(bakKey, rec.bytes,
+        { backupOf: session.key, importedFile: file.name });
+      diagLog('save NDS: anterior preservado em ' + bakKey);
+    }
+    let snap;
+    if (state.threadMode === 'worker') {
+      const copy = bytes.slice();
+      const reply = await ndsSaveRequest('nds-save-import',
+        { bytes: copy.buffer }, [copy.buffer]);
+      snap = { bytes: new Uint8Array(reply.bytes),
+               hashLo: reply.hashLo, hashHi: reply.hashHi,
+               saveInfo: reply.saveInfo };
+    } else {
+      if (!singleHost.core || !singleHost.core.importSave)
+        throw new Error('core single-thread sem import de save');
+      snap = singleHost.core.importSave(bytes);
+    }
+    session.blocked = false;
+    session.saveInfo = snap.saveInfo || session.saveInfo;
+    await ndsSaveStore.set(session.key, snap.bytes, {
+      name: session.exportName, size: snap.bytes.length,
+      savedAt: Date.now(), reason: 'import:' + file.name
+    });
+    session.lastHash = ndsSaveHashKey(snap);
+    session.dirtyPosted = false;
+    markNdsSaveSaved(snap);
+    diagLog('save NDS importado de ' + file.name + ' (' +
+      bytes.length + ' -> ' + snap.bytes.length +
+      ' bytes do chip); jogo reiniciou com ele');
+    setStatus('save NDS importado (' + snap.bytes.length +
+      ' bytes) — jogo reiniciou com ele');
+  } catch (e) {
+    diagLog('importar save NDS falhou: ' + e.message);
+    setStatus('erro ao importar save NDS: ' + e.message, true);
+  }
+}
+
 /* ================================================================== */
 /* Entrada: teclado + gamepad + toque -> bitmask P1 (+ eixos)         */
 /* ================================================================== */
@@ -694,9 +958,13 @@ function ndsLayoutRects(dst) {
   return NL.computeLayout(dst.w, dst.h - reserve, state.ndsLayout, gap);
 }
 function updateNdsLayoutBtn() {
-  if (!els.btnNdsLayout) return;
-  els.btnNdsLayout.hidden = !isNdsGame();
-  els.btnNdsLayout.textContent = 'NDS · ' + state.ndsLayout;
+  const show = isNdsGame();
+  if (els.btnNdsLayout) {
+    els.btnNdsLayout.hidden = !show;
+    els.btnNdsLayout.textContent = 'NDS · ' + state.ndsLayout;
+  }
+  if (els.btnNdsSaveExport) els.btnNdsSaveExport.hidden = !show;
+  if (els.btnNdsSaveImport) els.btnNdsSaveImport.hidden = !show;
 }
 function cycleNdsLayout() {
   if (!NL) { setStatus('layout NDS indisponível: nds-layout.js ausente'); return; }
@@ -2232,7 +2500,7 @@ const audio = {
 const singleHost = {
   core: null,
   fb: new Uint8Array(MAX_W * MAX_H * 4),
-  async open(system, gameBytes, biosBytes, wasmUrls) {
+  async open(system, gameBytes, biosBytes, wasmUrls, saveBytes) {
     this.core = null;
     try {
       this.core = await loadWasmCoreHere(system, wasmUrls, this);
@@ -2246,7 +2514,7 @@ const singleHost = {
         'Abra o Diagnóstico p/ ver as tentativas.', true);
       showDiagPanel();
     }
-    this.core.open(gameBytes, biosBytes);
+    this.core.open(gameBytes, biosBytes, saveBytes);
     /* Eixo F9 antes do primeiro quadro (estado GPU já vale no
        quadro 1); no netplay nasce CPU e o pedido volta ao sair.
        Recusa: raster CPU declarado, apresentação intacta. */
@@ -2262,7 +2530,10 @@ const singleHost = {
       this.core.setTouch(stylus.down, stylus.x, stylus.y);
     }
     this.core.setInput(0, buttons, ax, ay);
-    return this.core.runFrame();
+    const result = this.core.runFrame();
+    if (state.system === 'nds' && this.core.saveDirty &&
+        this.core.saveDirty()) noteNdsSaveDirty();
+    return result;
   }
 };
 
@@ -2394,6 +2665,14 @@ const netplayUi = {
       ' · stalls ' + stats.stalls +
       (stats.buffered ? ' · ajustando delay…' : '') +
       (stats.transfer ? ' · ' + stats.transfer.text : '') +
+      (stats.topGear && stats.topGear.candidate
+        ? ' · Top Gear câmera jogador ' +
+          ((stats.topGear.cameraSlot >= 0 ? stats.topGear.cameraSlot : stats.player) + 1) +
+          (stats.topGear.cameraApplied ? '' : ' (NÃO aplicada: contrato do núcleo ausente)') +
+          (stats.topGear.hashSuspect
+            ? ' · suspeita de hash (sim) no quadro ' + stats.topGear.hashSuspectFrame
+            : '')
+        : '') +
       (stats.desyncFrame >= 0 ? ' · DESYNC no quadro ' + stats.desyncFrame : '');
     /* DESYNC é crítico e o painel pode estar fechado/overlay
        oculto: anuncia 1x por quadro de desync no banner/status. */
@@ -2402,6 +2681,16 @@ const netplayUi = {
       this._desyncAnnounced = stats.desyncFrame;
       setStatus('DESYNC no quadro ' + stats.desyncFrame +
         ' — estados divergiram (ROM/versão diferente?)', true);
+    }
+    /* Suspeita nível A (sim) não para a sessão: avisa 1x por
+       quadro suspeito, sem tratar como desync. */
+    if (stats.topGear && stats.topGear.hashSuspect &&
+        stats.desyncFrame < 0 &&
+        this._suspectAnnounced !== stats.topGear.hashSuspectFrame) {
+      this._suspectAnnounced = stats.topGear.hashSuspectFrame;
+      setStatus('suspeita de hash (sim) no quadro ' +
+        stats.topGear.hashSuspectFrame +
+        ' — conferindo pelhero, sessão segue', false);
     }
     this.renderOverlay();
   },
@@ -2726,8 +3015,20 @@ function makeWasmCoreHere(instance, system, host) {
   let rasterApplied = false; // eixo F9 aplicado neste core
   return {
     kind: 'wasm',
-    open(gameBytes, biosBytes) {
+    open(gameBytes, biosBytes, saveBytes) {
       const sid = SYSTEM_IDS[system] || 0;
+      if (typeof ex.emu_set_pending_save === 'function') {
+        if (saveBytes && saveBytes.length) {
+          const sp = writeBytes(saveBytes);
+          const sst = ex.emu_set_pending_save(sp, saveBytes.length);
+          free(sp, saveBytes.length);
+          if (sst !== 0)
+            diagLog('emu_set_pending_save retornou ' + sst);
+        } else ex.emu_set_pending_save(0, 0);
+      } else if (saveBytes && saveBytes.length) {
+        diagLog('core sem emu_set_pending_save: save guardado ' +
+          'não entregue (wasm antigo)');
+      }
       if (biosBytes && biosBytes.length && typeof ex.emu_set_bios === 'function') {
         const bp = writeBytes(biosBytes);
         ex.emu_set_bios(bp, biosBytes.length, sid);
@@ -2740,6 +3041,46 @@ function makeWasmCoreHere(instance, system, host) {
     },
     setInput(player, buttons, ax, ay) {
       if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
+    },
+    saveInfo() {
+      if (typeof ex.emu_save_len !== 'function') return null;
+      const len = ex.emu_save_len() | 0;
+      if (!len) return null;
+      return { len,
+        loaded: typeof ex.emu_save_loaded === 'function' &&
+          ex.emu_save_loaded() === 1,
+        sourceLen: typeof ex.emu_save_source_len === 'function'
+          ? ex.emu_save_source_len() | 0 : 0,
+        extra: typeof ex.emu_save_extra === 'function' &&
+          ex.emu_save_extra() === 1 };
+    },
+    saveDirty() {
+      return typeof ex.emu_save_dirty === 'function' &&
+        ex.emu_save_dirty() === 1;
+    },
+    readSave() {
+      const info = this.saveInfo();
+      if (!info) return null;
+      const ptr = ex.emu_save_ptr() >>> 0;
+      const bytes = new Uint8Array(memory.buffer, ptr, info.len).slice();
+      const hashLo = ex.emu_save_hash_lo() >>> 0; // lo antes do hi
+      const hashHi = ex.emu_save_hash_hi() >>> 0;
+      return { bytes, hashLo, hashHi, len: info.len };
+    },
+    markSaveSaved(hashLo, hashHi) {
+      if (typeof ex.emu_save_mark_saved === 'function')
+        ex.emu_save_mark_saved(hashLo >>> 0, hashHi >>> 0);
+    },
+    importSave(bytes) {
+      if (typeof ex.emu_import_save !== 'function')
+        throw new Error('core sem emu_import_save (wasm antigo)');
+      const ptr = writeBytes(bytes);
+      const st = ex.emu_import_save(ptr, bytes.length);
+      free(ptr, bytes.length);
+      if (st !== 0) throw new Error('emu_import_save retornou ' + st);
+      const snap = this.readSave();
+      snap.saveInfo = this.saveInfo();
+      return snap;
     },
     /* Eixo F9 (single-thread): mesmo contrato do worker. Ligado
        e aplicado, emu_run_frame não rasteriza na CPU e o estado
@@ -2859,6 +3200,11 @@ function makeDemoCoreHere(host) {
       return { applied: false, kind: 0,
         reason: 'demonstração sem core wasm: raster CPU' };
     },
+    saveInfo() { return null; },
+    saveDirty() { return false; },
+    readSave() { return null; },
+    markSaveSaved() {},
+    importSave() { throw new Error('demonstração sem save'); },
     targetFps() { return 60; }, // demo: 800 amostras/quadro a 48 kHz
     runFrame() {
       const t0 = performance.now();
@@ -2958,7 +3304,20 @@ const workerHost = {
         if (msg.rasterWanted && !msg.rasterApplied && !netplayActive()) {
           handleRasterRefused(msg.rasterReason);
         }
+        const pendingSave = workerHost._pendingNdsSave;
+        workerHost._pendingNdsSave = null;
+        activateNdsSaveSession(pendingSave ? pendingSave.session : null,
+          msg.saveInfo || null);
         workerHost._settleOpenWaiters(null);
+      } else if (msg.type === 'nds-save-dirty') {
+        noteNdsSaveDirty();
+      } else if (msg.type === 'nds-save-reply') {
+        const pending = ndsSavePending.get(msg.id);
+        if (pending) {
+          ndsSavePending.delete(msg.id);
+          if (msg.error) pending.reject(new Error(msg.error));
+          else pending.resolve(msg.value);
+        }
       } else if (msg.type === 'gpu-raster-status') {
         handleRasterStatus(msg.wanted, msg.applied, msg.reason);
       } else if (msg.type === 'gpu-raster-static') {
@@ -3038,12 +3397,18 @@ const workerHost = {
         ps1Ack(msg.seq || 0); // destrava o backpressure
       } else if (msg.type === 'demo') {
         state.coreKind = 'demo';
+        const pendingDemo = workerHost._pendingNdsSave;
+        workerHost._pendingNdsSave = null;
+        activateNdsSaveSession(pendingDemo ? pendingDemo.session : null,
+          null);
         diagLog('worker sem core wasm: ' + msg.text);
         setStatus('erro: ' + msg.text +
           ' Abra o Diagnóstico p/ ver as tentativas.', true);
         showDiagPanel();
       } else if (msg.type === 'error') {
         state.coreKind = 'erro';
+        workerHost._pendingNdsSave = null;
+        activateNdsSaveSession(null, null);
         diagLog('erro do worker/core: ' + msg.text);
         setStatus('erro: ' + msg.text +
           ' (etapa: ' + bootStage.stage + ') — abra o Diagnóstico.', true);
@@ -3079,9 +3444,14 @@ const workerHost = {
     };
     this.worker.postMessage({ type: 'init', sab: this.sab });
   },
-  open(system, gameBuffer, biosBytes, wasmUrls) {
+  _pendingNdsSave: null,
+  open(system, gameBuffer, biosBytes, wasmUrls, saveBytes) {
     const biosBuffer = biosBytes ? biosBytes.slice().buffer : null;
-    const transfer = biosBuffer ? [gameBuffer, biosBuffer] : [gameBuffer];
+    const saveBuffer = saveBytes && saveBytes.length
+      ? saveBytes.slice().buffer : null;
+    const transfer = [gameBuffer];
+    if (biosBuffer) transfer.push(biosBuffer);
+    if (saveBuffer) transfer.push(saveBuffer);
     state.lastFrameSeq = -1;
     state.lastFrame = null;
     this.tornRepeats = 0;
@@ -3089,7 +3459,8 @@ const workerHost = {
        netplay). No netplay o pedido fica guardado no worker e
        só aplica depois do np-end. */
     this.worker.postMessage(
-      { type: 'open', system, game: gameBuffer, bios: biosBuffer, wasmUrls,
+      { type: 'open', system, game: gameBuffer, bios: biosBuffer,
+        save: saveBuffer, wasmUrls,
         gpuRasterWanted: state.axes.raster === 'gpu',
         gpuRasterApply: !netplayActive() }, transfer);
   },
@@ -3369,6 +3740,9 @@ function loadRecents() {
    confirmar), sha256 (já conferido na transferência). */
 async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
   opts = opts || {};
+  /* Grava o save do jogo atual antes de trocar: reabrir o mesmo
+     jogo não pode carregar o guardado velho por cima do progresso. */
+  await flushNdsSaveNow('trocar de jogo');
   if (netplayUi.session && !opts.keepNetplay) {
     netplayUi.disconnect(); // jogo novo: sala antiga cai
   }
@@ -3438,6 +3812,16 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
         : ' — o core pode recusar ou rodar sem ela'));
   }
 
+  let preparedSave = null;
+  try {
+    preparedSave = await prepareNdsSave(gameBuffer, system, opts);
+  } catch (e) {
+    diagLog('save NDS: preparar persistência falhou (' + e.message +
+      ') — jogo abre sem save guardado nesta sessão');
+    setStatus('aviso: save NDS não pôde ser preparado (' +
+      e.message + ')', true);
+  }
+
   setStage('audio');
   /* Áudio com teto: se pendurar, o jogo abre mesmo assim e o
      áudio se resolve em segundo plano/fallback declarado. */
@@ -3456,15 +3840,21 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
        confirma vira erro nomeado + diagnóstico, nunca 0,00 ms. */
     const opened = workerHost.waitOpened(opts.disc ? 180000 : 60000);
     if (opts.disc) {
+      workerHost._pendingNdsSave = null;
+      activateNdsSaveSession(null, null);
       workerHost.openDisc(system, opts.disc.descriptor, biosBytes,
         wasmUrlsFor(system));
     } else {
-      workerHost.open(system, gameBuffer, biosBytes, wasmUrlsFor(system));
+      workerHost._pendingNdsSave = preparedSave;
+      workerHost.open(system, gameBuffer, biosBytes, wasmUrlsFor(system),
+        preparedSave ? preparedSave.saveBytes : null);
     }
     try {
       await opened;
     } catch (e) {
       state.coreKind = 'erro';
+      workerHost._pendingNdsSave = null;
+      activateNdsSaveSession(null, null);
       diagLog('worker não abriu ' + name + ': ' + e.message +
         ' (etapa: ' + bootStage.stage + ')');
       setStatus('erro: o worker não abriu "' + name + '" (' + e.message +
@@ -3476,6 +3866,7 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
     }
   } else if (opts.disc) {
     state.coreKind = 'erro';
+    activateNdsSaveSession(null, null);
     setStatus('erro: disco sob demanda exige worker+SAB ' +
       '(crossOriginIsolated); neste modo single-thread ele não ' +
       'lê bloqueando — iPhone antigo/iOS 15 sem SAB fica sem ' +
@@ -3483,7 +3874,12 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
     if (opts.awaitOpened) throw new Error('disco sob demanda sem worker+SAB');
   } else {
     try {
-      await singleHost.open(system, new Uint8Array(gameBuffer), biosBytes, wasmUrlsFor(system));
+      await singleHost.open(system, new Uint8Array(gameBuffer), biosBytes,
+        wasmUrlsFor(system),
+        preparedSave ? preparedSave.saveBytes : null);
+      activateNdsSaveSession(preparedSave ? preparedSave.session : null,
+        singleHost.core && singleHost.core.saveInfo
+          ? singleHost.core.saveInfo() : null);
       setStage('primeiro-quadro');
       if (state.coreKind === 'wasm') {
         setStatus('rodando: ' + name + ' [' + system + '] — single-thread (' +
@@ -3491,6 +3887,7 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
       }
     } catch (e) {
       state.coreKind = 'erro';
+      activateNdsSaveSession(null, null);
       diagLog('erro ao abrir (single-thread): ' + e.message);
       setStatus('erro ao abrir: ' + e.message +
         ' (etapa: ' + bootStage.stage + ') — abra o Diagnóstico.', true);
@@ -3543,7 +3940,8 @@ const CATALOG_PLATFORMS = [
   ['saturn', 'SATURN', 'saturn', true],
   ['n64', 'N64', 'n64', true],
   ['megadrive', 'MEGA DRIVE', 'megadriver', true],
-  ['nds', 'NDS', 'nds', true]
+  ['nds', 'NDS', 'nds', true],
+  ['gamecube', 'GAMECUBE', 'gamecube', true]
 ];
 const catalog = {
   games: [],          // {id,name,rom,maxPlayers,core,system}
@@ -3665,7 +4063,7 @@ function renderCatalog() {
     const chip = document.createElement('span');
     chip.className = 'g-chip';
     chip.textContent = platformLabel(g.system) +
-      (['n64', 'saturn', 'psp', 'ps2', 'ps1', 'nds'].includes(g.system)
+      (['n64', 'saturn', 'psp', 'ps2', 'ps1', 'nds', 'gamecube'].includes(g.system)
         ? ' · interpretador na web' : '');
     const name = document.createElement('span');
     name.className = 'g-name';
@@ -4376,16 +4774,26 @@ function togglePause() {
     state.fpsWindowAt = 0;
   }
   if (state.threadMode === 'worker') workerHost.setPaused(state.paused);
+  if (state.paused) flushNdsSaveNow('pausar');
 }
 /* Aba escondida: rAF para e o timer do worker é estrangulado.
    Ao voltar, ressincroniza o deadline nos dois caminhos em vez
    de descartar/contar o tempo escondido como atraso. */
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
+  if (document.visibilityState !== 'visible') {
+    flushNdsSaveNow('aba escondida');
+    return;
+  }
   singlePacer.reset(false);
   state.fpsWindowAt = 0;
   state.lastRafAt = 0;
   if (state.threadMode === 'worker') workerHost.resetPacing();
+});
+
+window.addEventListener('pagehide', () => {
+  /* Melhor esforço: o navegador pode matar a aba antes do
+     OPFS/IDB comitar; debounce + pausar/esconder reduzem a janela. */
+  flushNdsSaveNow('fechar aba');
 });
 
 function wireUi() {
@@ -4435,6 +4843,17 @@ function wireUi() {
   els.btnAspect.addEventListener('click', toggleAspect);
   if (els.btnNdsLayout) {
     els.btnNdsLayout.addEventListener('click', cycleNdsLayout);
+  }
+  if (els.btnNdsSaveExport) {
+    els.btnNdsSaveExport.addEventListener('click', exportNdsSave);
+  }
+  if (els.btnNdsSaveImport && els.fileNdsSave) {
+    els.btnNdsSaveImport.addEventListener('click',
+      () => els.fileNdsSave.click());
+    els.fileNdsSave.addEventListener('change', () => {
+      importNdsSaveFile(els.fileNdsSave.files[0]);
+      els.fileNdsSave.value = '';
+    });
   }
   $('btn-full').addEventListener('click', toggleFullscreen);
   els.btnPause.addEventListener('click', togglePause);
@@ -4728,6 +5147,17 @@ async function init() {
       });
     await withTimeout(refreshBiosRows(), 4000, 'ler BIOS salva')
       .catch((e) => diagLog(e.message));
+    if (ndsSaveStore) {
+      await withTimeout(ndsSaveStore.init(), 4000,
+        'abrir store de save NDS').catch((e) => {
+          diagLog(e.message + ' — save NDS tenta IndexedDB');
+          ndsSaveStore.backend = ndsSaveStore.backend || 'idb';
+        });
+      diagLog('save NDS: store ' +
+        (ndsSaveStore.backend || 'idb').toUpperCase());
+    } else {
+      diagLog('save NDS indisponível: nds-save.js ausente no pacote');
+    }
 
     if (workerHost.available()) {
       state.threadMode = 'worker';

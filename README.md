@@ -3,25 +3,29 @@
 Versão web compilada dos Emuladores Zig, publicada no GitHub Pages:
 **https://predadorbr.github.io/emuladores-zig-web/**
 
-Fechamento 2026-12-27 (PSP web): classificação de disco por
-**conteúdo** (PSP ISO9660 `PSP_GAME`/`UMD_DATA.BIN`, magic
-CSO/PBP/ELF — nunca extensão/pasta/core do catálogo), fetch do
-Range envelopado (sem "Illegal invocation"), **raster GPU do
-PSP/GE no F9** (WebGPU compute, kind 12; single-thread/sem
-WebGPU declaram CPU wasm) e mecanismo sceAtrac exato com
-**silêncio declarado** (codec ATRAC3/ATRAC3+ ainda não entrou:
-efeitos SAS tocam, música/vozes Atrac seguem mudas). Inclui NDS,
-raster GPU PS1/Saturn/arcades e disco sob demanda por HTTP
-Range (PSP/PS1/Saturn/PS2, sem baixar o arquivo inteiro).
+Snapshot 2026-12-27 (builds das 18:42–19:03 UTC): inclui as frentes
+do dia — **NDS** com save no tamanho do chip (New Super Mario Bros.
+A2D/A2DP pt-BR = EEPROM 8 KiB, 8192 bytes; Mario Kart DS = FLASH
+256 KiB), persistência web OPFS/IndexedDB com export/import `.sav` e
+spin-skip exato; **PSP** com codec ATRAC3/ATRAC3+ ligado (FFmpeg LGPL,
+ver `licencas/`) e raster GPU no F9; **Saturn** sem o efeito fantasma
+do VDP1 e com o rasterizador de quads do Sonic R portado do C#;
+**GameCube** boot HLE com disco sob demanda por HTTP Range; e
+**netplay** com salas (host escolhe UDP puro no nativo ou WebRTC;
+web só WebRTC), delay manual/adaptativo e hash de dois níveis —
+provado no Top Gear fullscreen com câmera própria por jogador
+(loopback; NAT real fecha jogando).
 
 - Biblioteca por console (catálogo sob demanda de
   `https://jogos.centralnetpi.com.br/games.json`), busca,
-  **Abrir arquivo…** e arrastar-e-soltar.
+  **Abrir arquivo…** e arrastar-e-soltar. Disco sob demanda por
+  HTTP Range (PSP/PS1/Saturn/PS2/GameCube), sem baixar o inteiro;
+  classificação de disco por conteúdo.
 - F9 raster CPU/GPU, Shift+F9 apresentação
   (Canvas2D→WebGL1→WebGL2→WebGPU), F8 overlay, F10
   original/esticado nearest (NDS: layout das telas), F11 tela cheia.
 - Sistemas: NES, SNES, Mega Drive, PS1, N64, Saturn, PSP, PS2,
-  NDS e arcades NeoGeo/Capcom/Konami/Galaga/UMK3 —
+  NDS, GameCube e arcades NeoGeo/Capcom/Konami/Galaga/UMK3 —
   interpretador na web (sem JIT nativo).
 
 Este repositório contém **só o web compilado** (HTML/CSS/JS +

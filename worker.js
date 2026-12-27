@@ -90,6 +90,14 @@
  * nunca liga (lockstep rasteriza CPU p/ o hash de fb) — np-begin
  * força CPU e np-end reaplica o pedido do F9.
  *
+ * Save NDS: a main entrega o .sav guardado em msg.save na
+ * abertura (emu_set_pending_save antes do emu_open; core
+ * normaliza p/ o chip e reboot antes do 1o quadro). Dirty do
+ * core (checagem a cada ~300 quadros) vira {type:'nds-save-dirty'}
+ * 1x por episodio; main grava (debounce OPFS/IDB) e responde
+ * 'nds-save-saved' c/ o hash do snapshot. Read/import por
+ * 'nds-save-read'/'nds-save-import' c/ id (reply 'nds-save-reply').
+ *
  * Sem emulator*.wasm ao lado da página, roda o padrão de demonstração
  * (declarado no overlay) — serve para provar F9/F10/F11/entrada/ms sem core.
  */
@@ -111,7 +119,7 @@ var RANGE_BYTES = 256 * 1024; // bloco do core (disc_source/PSP)
 var SYSTEM_IDS = {
   nes: 1, snes: 2, megadrive: 3, ps1: 4, n64: 5, saturn: 6, psp: 7,
   neogeo: 8, capcom: 9, konami: 10, galaga: 11, umk3: 12, ps2: 13,
-  nds: 14
+  nds: 14, gamecube: 15
 };
 
 var sab = null, header = null, input = null, fbView = null, audioView = null;
@@ -458,8 +466,9 @@ function npHandle(msg) {
       rasterKind = 0;
       postRasterStatus(rasterWanted
         ? 'netplay: raster CPU (hash de fb), GPU não ligado' : '');
-      npReply(msg.id, np ? { supported: np.supported(), gameHash: np.gameHashHex() }
-                         : { supported: false, gameHash: '' });
+      npReply(msg.id, np ? { supported: np.supported(), gameHash: np.gameHashHex(),
+                             topGear: np.topGear ? np.topGear() : null }
+                         : { supported: false, gameHash: '', topGear: null });
     } else if (msg.type === 'np-hello') {
       var hello = np.hello(msg.delay, !!msg.checkFramebuffer,
         msg.playerCount || 2);
@@ -522,8 +531,20 @@ function makeWasmCore(instance, systemName) {
 
   return {
     kind: 'wasm',
-    open: function (gameBytes, biosBytes) {
+    open: function (gameBytes, biosBytes, saveBytes) {
       var sid = SYSTEM_IDS[systemName] || 0;
+      if (typeof ex.emu_set_pending_save === 'function') {
+        if (saveBytes && saveBytes.length) {
+          var sp = writeBytes(saveBytes);
+          var sst = ex.emu_set_pending_save(sp, saveBytes.length);
+          free(sp, saveBytes.length);
+          if (sst !== 0) log('emu_set_pending_save retornou ' + sst);
+        } else {
+          ex.emu_set_pending_save(0, 0);
+        }
+      } else if (saveBytes && saveBytes.length) {
+        log('core sem emu_set_pending_save: save guardado nao entregue (wasm antigo)');
+      }
       if (biosBytes && biosBytes.length) {
         if (typeof ex.emu_set_bios === 'function') {
           var bp = writeBytes(biosBytes);
@@ -775,6 +796,49 @@ function makeWasmCore(instance, systemName) {
     targetFps: function () {
       return typeof ex.emu_target_fps === 'function' ? ex.emu_target_fps() || 60 : 60;
     },
+    saveInfo: function () {
+      if (typeof ex.emu_save_len !== 'function') return null;
+      var len = ex.emu_save_len() | 0;
+      if (!len) return null;
+      return { len: len,
+        loaded: typeof ex.emu_save_loaded === 'function' &&
+          ex.emu_save_loaded() === 1,
+        sourceLen: typeof ex.emu_save_source_len === 'function'
+          ? ex.emu_save_source_len() | 0 : 0,
+        extra: typeof ex.emu_save_extra === 'function' &&
+          ex.emu_save_extra() === 1 };
+    },
+    saveDirty: function () {
+      return typeof ex.emu_save_dirty === 'function' &&
+        ex.emu_save_dirty() === 1;
+    },
+    saveCheck: function () {
+      return typeof ex.emu_save_check === 'function' &&
+        ex.emu_save_check() === 1;
+    },
+    readSave: function () {
+      var info = this.saveInfo();
+      if (!info) return null;
+      var ptr = ex.emu_save_ptr() >>> 0;
+      var bytes = new Uint8Array(memory.buffer, ptr, info.len).slice();
+      var hashLo = ex.emu_save_hash_lo() >>> 0; // lo antes do hi
+      var hashHi = ex.emu_save_hash_hi() >>> 0;
+      return { bytes: bytes, hashLo: hashLo, hashHi: hashHi,
+               len: info.len };
+    },
+    markSaveSaved: function (hashLo, hashHi) {
+      if (typeof ex.emu_save_mark_saved === 'function')
+        ex.emu_save_mark_saved(hashLo >>> 0, hashHi >>> 0);
+    },
+    importSave: function (bytes) {
+      if (typeof ex.emu_import_save !== 'function')
+        throw new Error('core sem emu_import_save (wasm antigo)');
+      var ptr = writeBytes(bytes);
+      var st = ex.emu_import_save(ptr, bytes.length);
+      free(ptr, bytes.length);
+      if (st !== 0) throw new Error('emu_import_save retornou ' + st);
+      return this.saveInfo();
+    },
     close: function () { if (typeof ex.emu_close === 'function') ex.emu_close(); }
   };
 }
@@ -898,6 +962,12 @@ function makeDemoCore() {
     },
     audioRate: function () { return 48000; },
     targetFps: function () { return 60; },
+    saveInfo: function () { return null; },
+    saveDirty: function () { return false; },
+    saveCheck: function () { return false; },
+    readSave: function () { return null; },
+    markSaveSaved: function () {},
+    importSave: function () { throw new Error('demonstração sem save'); },
     close: function () {}
   };
 }
@@ -926,6 +996,16 @@ function publishFrame(r, fps) {
   Atomics.add(header, 0, 1); // publica o quadro por último
   Atomics.notify(header, 0);
   frameWriteEnd(); // par: fb/estado + metadados íntegros p/ cópia
+}
+
+var saveDirtyPosted = false;
+function maybePostSaveDirty(forceCheck) {
+  if (!core || system !== 'nds') return;
+  var dirty = forceCheck ? core.saveCheck() : core.saveDirty();
+  if (dirty && !saveDirtyPosted) {
+    saveDirtyPosted = true;
+    post('nds-save-dirty', {});
+  }
 }
 
 function step() {
@@ -996,6 +1076,7 @@ function step() {
         emulatedTotal += 1;
       }
       publishFrame(r, fps);
+      maybePostSaveDirty(false);
     }
   } catch (e) {
     frameWriteEnd(); // escrita falhou no meio: não deixa o seqlock ímpar
@@ -1040,6 +1121,8 @@ self.onmessage = async function (ev) {
         rasterWanted = msg.gpuRasterWanted;
       netplayDisconnect();
       stopLoop();
+      maybePostSaveDirty(true); // seguranca: main ja gravou antes
+      saveDirtyPosted = false;
       if (core) { try { core.close(); } catch (e) { /* troca de jogo */ } core = null; }
       rasterApplied = false;
       rasterKind = 0;
@@ -1078,7 +1161,9 @@ self.onmessage = async function (ev) {
         core.openDisc(new Uint8Array(msg.discDescriptor),
           msg.bios ? new Uint8Array(msg.bios) : null);
       } else {
-        core.open(new Uint8Array(msg.game), msg.bios ? new Uint8Array(msg.bios) : null);
+        core.open(new Uint8Array(msg.game),
+          msg.bios ? new Uint8Array(msg.bios) : null,
+          msg.save ? new Uint8Array(msg.save) : null);
       }
       /* Liga o raster pedido ANTES do primeiro quadro: o estado
          GPU já vale no quadro 1 (sem quadro CPU de troca). Em
@@ -1093,7 +1178,8 @@ self.onmessage = async function (ev) {
       }
       post('opened', { kind: core.kind, system: system,
         rasterWanted: rasterWanted, rasterApplied: rasterApplied,
-        rasterReason: rasterReason });
+        rasterReason: rasterReason,
+        saveInfo: core.saveInfo ? core.saveInfo() : null });
       startLoop();
     } else if (msg.type === 'gpu-raster') {
       /* Eixo F9 ao vivo: vale do próximo quadro emulado; o quadro
@@ -1111,15 +1197,59 @@ self.onmessage = async function (ev) {
       /* Main perdeu os estáticos (device recriado): reenvia na
          próxima publicação. */
       rasterStaticSentGen = 0;
+    } else if (msg.type === 'nds-save-read' ||
+               msg.type === 'nds-save-import' ||
+               msg.type === 'nds-save-saved' ||
+               msg.type === 'nds-save-retry' ||
+               msg.type === 'nds-save-check') {
+      try {
+        if (msg.type === 'nds-save-saved') {
+          if (core) core.markSaveSaved(msg.hashLo, msg.hashHi);
+          saveDirtyPosted = false;
+          maybePostSaveDirty(false); // mudou durante a gravacao?
+        } else if (msg.type === 'nds-save-retry') {
+          saveDirtyPosted = false;
+          maybePostSaveDirty(true);
+        } else if (msg.type === 'nds-save-check') {
+          maybePostSaveDirty(true);
+        } else if (msg.type === 'nds-save-read') {
+          var snap = core ? core.readSave() : null;
+          if (!snap) throw new Error('sem save NDS no core');
+          var buf = snap.bytes.buffer.slice(snap.bytes.byteOffset,
+            snap.bytes.byteOffset + snap.bytes.byteLength);
+          self.postMessage({ type: 'nds-save-reply', id: msg.id,
+            value: { bytes: buf, hashLo: snap.hashLo,
+                     hashHi: snap.hashHi, len: snap.len } }, [buf]);
+        } else { // import: troca, reboot e devolve o normalizado
+          if (!core) throw new Error('sem jogo aberto');
+          var info = core.importSave(new Uint8Array(msg.bytes));
+          saveDirtyPosted = false;
+          var snap2 = core.readSave();
+          var buf2 = snap2.bytes.buffer.slice(snap2.bytes.byteOffset,
+            snap2.bytes.byteOffset + snap2.bytes.byteLength);
+          self.postMessage({ type: 'nds-save-reply', id: msg.id,
+            value: { bytes: buf2, hashLo: snap2.hashLo,
+                     hashHi: snap2.hashHi, len: snap2.len,
+                     saveInfo: info } }, [buf2]);
+        }
+      } catch (e) {
+        if (msg.id != null)
+          post('nds-save-reply', { id: msg.id,
+            error: String(e && e.message ? e.message : e) });
+        else post('log', { text: 'save NDS: ' +
+          String(e && e.message ? e.message : e) });
+      }
     } else if (msg.type && msg.type.indexOf('np-') === 0) {
       npHandle(msg);
     } else if (msg.type === 'pause') {
       paused = !!msg.paused;
+      if (paused) maybePostSaveDirty(true);
       if (!paused) pacer.reset(false); // retomar sem cobrar a pausa
       if (header) Atomics.store(header, 6, (running ? 1 : 0) | (paused ? 2 : 0));
     } else if (msg.type === 'reset-pacing') {
       pacer.reset(false); // aba voltou a ficar visível
     } else if (msg.type === 'stop') {
+      maybePostSaveDirty(true);
       netplayDisconnect();
       stopLoop();
       if (core) { try { core.close(); } catch (e) { /* fim */ } core = null; }

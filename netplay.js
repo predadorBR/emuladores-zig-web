@@ -184,6 +184,36 @@
       label: 'relay legado', cls: 'relay', canJoinWeb: true, reason: '' };
   }
 
+  /* Top Gear Fullscreen (câmera por jogador, ETAPA2N): linha
+     pura do overlay. info.topGear vem do core wasm
+     (exports emu_netplay_topgear/camera/hash_suspect): candidata
+     detectada por CRC, slot = jogador local, câmera aplicada
+     só com o contrato do núcleo presente — sem ele declara,
+     nunca finge. Suspeita (hash sim, nível A) ≠ desync
+     (pelhero, nível B): textos distintos. null = jogo comum. */
+  function topGearLine(info) {
+    var tg = (info && info.topGear) || null;
+    if (!tg || !tg.candidate) return null;
+    var slot = tg.cameraSlot == null || tg.cameraSlot < 0
+      ? (info.player == null ? -1 : info.player) : tg.cameraSlot;
+    var text = 'Top Gear fullscreen · câmera ' +
+      (slot >= 0 ? 'jogador ' + (slot + 1) + ' (slot ' + slot + ')'
+        : 'aguardando slot') +
+      (tg.cameraApplied ? '' : ' · câmera NÃO aplicada (contrato do núcleo ausente)') +
+      (tg.modeApplied ? ' · hash sim/pelhero' : ' · hash dois níveis não ligado');
+    var cls = tg.cameraApplied && tg.modeApplied ? 'good' : 'bad';
+    if (info.desyncFrame != null && info.desyncFrame >= 0) {
+      text += ' · DESYNC no quadro ' + info.desyncFrame;
+      cls = 'bad';
+    } else if (tg.hashSuspect) {
+      text += ' · suspeita de hash (sim)' +
+        (tg.hashSuspectFrame >= 0 ? ' no quadro ' + tg.hashSuspectFrame : '') +
+        ' — conferindo pelhero';
+      cls = 'ok';
+    }
+    return { player: -2, cls: cls, text: text };
+  }
+
   /* Modelo puro do overlay vertical de jogadores (testável sem DOM):
      uma linha por jogador, ex. "Jogador 1 - 6 MS (você) · boa",
      + linha de delay/transporte. Latência = RTT do ping pelo
@@ -218,6 +248,8 @@
           info.roomTransport || info.transport) +
         (info.stalls != null ? ' · stalls ' + info.stalls : '')
     });
+    var tgLine = topGearLine(info);
+    if (tgLine) lines.push(tgLine);
     return lines;
   }
 
@@ -399,6 +431,24 @@
       observeRttMs: function (ms) { ex.emu_netplay_observe_rtt(ms); },
       requestManualDelay: function (frames) { ex.emu_netplay_request_delay(frames); },
       setAdaptive: function (on) { ex.emu_netplay_set_adaptive(on ? 1 : 0); },
+      /* Top Gear câmera/slot/suspeita; wasm antigo -> null. */
+      topGear: function () {
+        if (typeof ex.emu_netplay_topgear_candidate !== 'function') return null;
+        return {
+          candidate: ex.emu_netplay_topgear_candidate() === 1,
+          crc32: (typeof ex.emu_netplay_rom_crc32 === 'function'
+            ? (ex.emu_netplay_rom_crc32() >>> 0)
+                .toString(16).padStart(8, '0').toUpperCase() : ''),
+          cameraSlot: ex.emu_netplay_camera_slot(),
+          cameraApplied: ex.emu_netplay_camera_applied() === 1,
+          modeApplied: typeof ex.emu_netplay_topgear_mode_applied === 'function'
+            && ex.emu_netplay_topgear_mode_applied() === 1,
+          hashSuspect: typeof ex.emu_netplay_hash_suspect === 'function'
+            && ex.emu_netplay_hash_suspect() === 1,
+          hashSuspectFrame: typeof ex.emu_netplay_hash_suspect_frame === 'function'
+            ? ex.emu_netplay_hash_suspect_frame() : -1
+        };
+      },
       stats: function () {
         return {
           frames: ex.emu_netplay_stat_frames(),
@@ -410,7 +460,8 @@
           rttMs: ex.emu_netplay_stat_rtt_ms(),
           desyncFrame: ex.emu_netplay_stat_desync_frame(),
           buffered: ex.emu_netplay_stat_buffered() === 1,
-          overlay: readOverlayState(ex)
+          overlay: readOverlayState(ex),
+          topGear: this.topGear()
         };
       }
     };
@@ -1167,6 +1218,7 @@
         return;
       }
       self._gameHash = prep.gameHash || '';
+      self._topGear = prep.topGear || null;
       self._openSignaling(url, cfg);
     }).catch(function (e) {
       self._status('error', 'netplay indisponível: ' + e.message);
@@ -1180,7 +1232,8 @@
     if (!core) return Promise.resolve({ supported: false, gameHash: '' });
     return Promise.resolve({
       supported: core.supported(),
-      gameHash: core.gameHashHex ? core.gameHashHex() : ''
+      gameHash: core.gameHashHex ? core.gameHashHex() : '',
+      topGear: core.topGear ? core.topGear() : null
     });
   };
   NetplaySession.prototype._coreHello = function (delay) {
@@ -1992,6 +2045,7 @@
         return;
       }
       self._gameHash = prep.gameHash || self._gameHash;
+      if (prep.topGear) self._topGear = prep.topGear;
       self._gameReady = true;
       self._gameState = 'ready';
       self._transfer = null;
@@ -2407,9 +2461,12 @@
         return;
       }
       if (code !== 0) {
-        self._status('error', 'core recusou iniciar o netplay de ' +
-          self.playerCount + ' jogadores como jogador ' +
-          (self.player + 1) + ' (código ' + code + ')');
+        self._status('error', code === -8
+          ? 'Top Gear câmera por jogador é p/ 2 jogadores nesta ROM ' +
+            '(slot 0/1) — crie sala de 2 jogadores'
+          : 'core recusou iniciar o netplay de ' +
+            self.playerCount + ' jogadores como jogador ' +
+            (self.player + 1) + ' (código ' + code + ')');
         self.disconnect();
         return;
       }
@@ -2419,6 +2476,10 @@
         self.playerCount + ', delay ' + delay +
         ' quadro(s) (' + (self.delayMode === 'auto' ? 'automático' : 'manual') +
         ') — jogo reiniciou sincronizado' +
+        (self._topGear && self._topGear.candidate
+          ? ' · Top Gear fullscreen: sua câmera é o jogador ' +
+            (self.player + 1) + ' (slot ' + self.player + ')'
+          : '') +
         (self._receivedTemporary
           ? ' (jogo temporário do host, só nesta sessão)' : ''));
       self._startPing();
@@ -2592,6 +2653,7 @@
       desyncFrame: coreStats.desyncFrame == null ? -1 : coreStats.desyncFrame,
       players: this.playersInfo(),
       coreOverlay: coreStats.overlay || null,
+      topGear: coreStats.topGear || this._topGear || null,
       gameState: this._gameState,
       gameReady: this._gameReady,
       receivedTemporary: this._receivedTemporary,
@@ -2684,6 +2746,7 @@
     AdaptiveDelayController: AdaptiveDelayController,
     qualityOf: qualityOf,
     overlayModel: overlayModel,
+    topGearLine: topGearLine,
     WEB_TRANSPORTS: WEB_TRANSPORTS,
     normalizeRoomTransport: normalizeRoomTransport,
     transportLabel: transportLabel,

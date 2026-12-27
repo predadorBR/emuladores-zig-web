@@ -1,6 +1,6 @@
 /* Emuladores Zig — disco sob demanda por HTTP Range (web).
  *
- * PSP/PS1/Saturn/PS2 da biblioteca NÃO baixam o arquivo inteiro:
+ * PSP/PS1/Saturn/PS2/GameCube da biblioteca NÃO baixam o arquivo inteiro:
  * o core (worker wasm) pede intervalos exatos, a thread principal
  * busca só esses bytes com `Range: bytes=inicio-fim`, confere
  * `206 Partial Content` + `Content-Range` e entrega pelo SAB.
@@ -20,7 +20,7 @@
 (function (global) {
   'use strict';
 
-  var DISC_SYSTEMS = { psp: true, ps1: true, saturn: true, ps2: true };
+  var DISC_SYSTEMS = { psp: true, ps1: true, saturn: true, ps2: true, gamecube: true };
   var DEFAULT_MEMORY_CACHE_BYTES = 16 * 1024 * 1024;
 
   function isDiscSystem(system) {
