@@ -187,8 +187,23 @@
   function RangeReader(url, opts) {
     opts = opts || {};
     this.url = url;
-    this.fetchFn = opts.fetchFn ||
-      (typeof fetch !== 'undefined' ? fetch : null);
+    /* fetch do navegador EXIGE o receptor Window: guardar a
+       função solta e chamar como método (this.fetchFn(...),
+       receptor = leitor) estoura "Failed to execute 'fetch'
+       on 'Window': Illegal invocation" no Chrome. Vale p/ o
+       padrão E p/ o fetchFn INJETADO (quem injeta o fetch
+       nativo solto, ex.: {fetchFn: fetch}, quebrava igual):
+       envelopar sempre chamando com receptor global. Valor
+       injetado que não é função é ignorado (cai p/ o padrão
+       ou p/ erro claro 'fetch indisponível'), nunca vira
+       TypeError cru no meio da leitura. */
+    var injected = typeof opts.fetchFn === 'function'
+      ? opts.fetchFn : null;
+    this.fetchFn = injected
+      ? function (u, o) { return injected.call(global, u, o); }
+      : (global && typeof global.fetch === 'function'
+        ? function (u, o) { return global.fetch(u, o); }
+        : null);
     this.expectedSize = opts.expectedSize || 0;
     this.cache = opts.cache || null;
     this.memoryCap = opts.memoryCacheBytes ||
@@ -247,8 +262,19 @@
     var timer = self.controller ? setTimeout(function () {
       try { self.controller.abort(); } catch (e) { /* ok */ }
     }, 30000) : 0;
-    return self.fetchFn(self.url, fetchOpts).then(function (resp) {
+    /* Promise.resolve().then: fetchFn que lança síncrono (ex.:
+       Illegal invocation) vira rejeição tratada, não exceção
+       solta fora do fluxo de erro da casca. */
+    return Promise.resolve().then(function () {
+      return self.fetchFn(self.url, fetchOpts);
+    }).then(function (resp) {
       if (timer) clearTimeout(timer);
+      if (!resp || typeof resp.status !== 'number' ||
+          typeof resp.arrayBuffer !== 'function') {
+        self.stats.errors++;
+        throw new Error('resposta inválida do servidor (' +
+          self.url + '): fetch não devolveu uma Response');
+      }
       if (resp.status === 200) {
         /* Sem Range: NÃO consome o corpo (seria o arquivo
            inteiro); cancela e declara. */
@@ -307,6 +333,18 @@
         var err = new Error('leitura sob demanda cancelada');
         err.code = 'cancelled';
         throw err;
+      }
+      /* Erro cru do navegador (Failed to fetch / Illegal
+         invocation / NetworkError) não vai p/ a tela em inglês:
+         traduz p/ pt-BR mantendo o detalhe original. */
+      if (e && (e.name === 'TypeError' ||
+          /failed to fetch|illegal invocation|networkerror|load failed/i
+            .test(String(e.message || e)))) {
+        self.stats.errors++;
+        throw new Error('não consegui ler do servidor (' + self.url +
+          '): falha de rede ou servidor inacessível — confira a ' +
+          'conexão e se o servidor de jogos está no ar [' +
+          String(e.message || e) + ']');
       }
       throw e;
     });

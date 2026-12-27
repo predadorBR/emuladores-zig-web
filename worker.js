@@ -5,7 +5,7 @@
  * no mesmo espírito dos rings SPSC do desktop. A thread principal (app.js)
  * apresenta e coleta entrada. Dois eixos independentes: F9 = raster
  * (CPU wasm aqui, ou GPU WebGPU compute na thread principal p/
- * SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1 — ligado, o
+ * SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn/PSP — ligado, o
  * core não rasteriza e
  * este worker publica o ESTADO por scanline/snapshot no lugar
  * do fb; PS1 é exceção: primitivas gravadas variáveis vão por
@@ -32,7 +32,9 @@
  *                   fb, ver gpu-raster.js packState/unpackState),
  *                   9 = PS1 (primitivas por postMessage ordenado,
  *                   região do fb livre p/ o download de sync),
- *                   10 = Saturn (LineJob VDP2 + snapshots no SAB)
+ *                   10 = Saturn (LineJob VDP2 + snapshots no SAB),
+ *                   12 = PSP (quadro gravado do GE por
+ *                   postMessage ordenado, VRAM persistente)
  *              [13] bytes do estado GPU (kind>0; senão 0;
  *                   kind 9: seq do quadro PS1 na fila)
  *              [14] raster GPU aplicado no core (0/1)
@@ -40,6 +42,13 @@
  *              [16] PS1 sync: 0 ocioso, 1 aguardando download,
  *                   2 download pronto na região do fb, 3 falhou
  *              [17] PS1 sync: id do pedido corrente
+ *              [26] PSP: seq aplicado na GPU (ack da main)
+ *              [27] PSP sync (desligar F9): 0 ocioso,
+ *                   1 aguardando download da VRAM (2 MiB na
+ *                   região do fb), 2 pronto, 3 falhou
+ *              [28] PSP sync: id do pedido corrente
+ *                   (kind 12 = PSP, primitivas do GE por
+ *                   postMessage ordenado, igual ao PS1)
  *              [25] seqlock do quadro: ímpar = worker escrevendo
  *                   a região do fb/estado + metadados [1..14],
  *                   par = quadro íntegro p/ a main copiar. A main
@@ -72,7 +81,7 @@
  *
  * Raster GPU (mensagem {type:'gpu-raster', on} do app, eixo F9):
  * emu_gpu_raster_set_enabled(1) aplicado (retorno 1 nos sistemas
- * prontos: SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1) faz
+ * prontos: SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn/PSP) faz
  * emu_run_frame pular o raster CPU (renderUs=0) e o estado vale a
  * partir do PRÓXIMO quadro emulado — o quadro já publicado continua
  * fb CPU e a main o apresenta uma vez. Recusado (0: outro sistema,
@@ -87,6 +96,7 @@
 'use strict';
 try { importScripts('gpu-raster.js'); } catch (e) { /* sem gpu-raster.js: raster CPU declarado */ }
 try { importScripts('ps1-raster.js'); } catch (e) { /* sem ps1-raster.js: PS1 raster CPU declarado */ }
+try { importScripts('psp-raster.js'); } catch (e) { /* sem psp-raster.js: PSP raster CPU declarado */ }
 try { importScripts('pacing.js'); } catch (e) { /* fallback mínimo abaixo */ }
 try { importScripts('compat.js'); } catch (e) { /* sem compat: só .wasm cru */ }
 try { importScripts('netplay.js'); } catch (e) { /* sem netplay.js: netplay declarado indisponível */ }
@@ -181,6 +191,10 @@ var appliedRasterKind = 0; // kind aplicado no core (0 = CPU)
 var ps1Seq = 0;
 var ps1SentGen = 0;
 var ps1SyncId = 0;
+/* PSP (kind 12): fila ordenada do quadro gravado do GE.
+ * pspSeq monotônica da sessão; ack da main no header [26]. */
+var pspSeq = 0;
+var pspSyncId = 0;
 var wasmEx = null; // exports do core corrente (sync do PS1)
 /* Geração estática já enviada à main (Neo Geo c_pix/fix/l0;
  * Capcom ROM gráfica,
@@ -303,6 +317,69 @@ function ps1RequestDownload(ex, seq) {
   if (!ptr) return false;
   new Uint8Array(ex.memory.buffer, ptr, 1024 * 512 * 2)
     .set(fbView.subarray(0, 1024 * 512 * 2));
+  return true;
+}
+
+/* PSP: copia o quadro gravado do GE e manda p/ a main na
+ * fila ordenada (transferível); libera o Frame no core
+ * depois de copiar (sem liberar, o próximo pack seguraria
+ * o quadro velho). Resync/pools são do core (upload
+ * integral + dedupe invalidado ao ligar) — sem base aqui.
+ * Retorna {seq, state} ou null. */
+function pspCopyAndPost(ex) {
+  if (typeof PspRaster === 'undefined') return null;
+  var state = PspRaster.readStateFromWasm(ex);
+  if (!state) return null;
+  var seq = ++pspSeq;
+  var names = ['cmd', 'prims', 'states', 'tileStart', 'tileList',
+               'xfer', 'texData', 'texUp', 'clutData', 'clutUp'];
+  var msg = { type: 'psp-frame', seq: seq, gen: state.gen,
+    width: state.width, height: state.height, disp: state.disp,
+    oom: state.oom, primCount: state.misc.primCount };
+  var transfer = [];
+  for (var i = 0; i < names.length; i++) {
+    msg[names[i]] = state[names[i]].buffer;
+    transfer.push(msg[names[i]]);
+  }
+  self.postMessage(msg, transfer);
+  if (typeof ex.emu_gpu_raster_psp_clear === 'function')
+    ex.emu_gpu_raster_psp_clear();
+  if (state.oom)
+    log('raster GPU PSP: gravador do GE sem memória (oom) — ' +
+      'main declara e volta p/ CPU');
+  return { seq: seq, state: state };
+}
+
+/* PSP desligando o F9: pede à main aplicar a fila até seq
+ * e baixar a VRAM da GPU (2 MiB) p/ a região do fb do SAB;
+ * bloqueia (Atomics.wait) e copia p/ a VRAM do core.
+ * true = baixou. Falha: CPU segue com a VRAM anterior,
+ * declarado no log (nunca finge que baixou). */
+function pspRequestDownload(ex, seq) {
+  if (!header || !fbView) return false;
+  var id = ++pspSyncId;
+  Atomics.store(header, 28, id);
+  Atomics.store(header, 27, 1);
+  post('psp-sync', { id: id, seq: seq });
+  var deadline = performance.now() + 5000;
+  while (Atomics.load(header, 27) === 1 &&
+         performance.now() < deadline) {
+    Atomics.wait(header, 27, 1, 250);
+  }
+  var state = Atomics.load(header, 27);
+  Atomics.store(header, 27, 0);
+  if (state !== 2 || Atomics.load(header, 28) !== id) {
+    pspSyncId++; // invalida resposta tardia
+    log('raster GPU PSP: download de VRAM ao desligar ' +
+      (state === 3 ? 'falhou na main' : 'expirou (5 s)') +
+      ' — CPU segue com a VRAM anterior');
+    return false;
+  }
+  var ptr = typeof ex.emu_gpu_raster_psp_vram_ptr === 'function'
+    ? ex.emu_gpu_raster_psp_vram_ptr() >>> 0 : 0;
+  if (!ptr) return false;
+  new Uint8Array(ex.memory.buffer, ptr, 2 * 1024 * 1024)
+    .set(fbView.subarray(0, 2 * 1024 * 1024));
   return true;
 }
 
@@ -500,7 +577,7 @@ function makeWasmCore(instance, systemName) {
       if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
     },
     /* Eixo F9: pede raster GPU ao core. Aplicado só nos sistemas
-       prontos (SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1)
+       prontos (SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn/PSP)
        com
        exports emu_gpu_raster_*; recusado = CPU declarado, sem
        tocar na apresentação. O estado vale do próximo quadro.
@@ -521,6 +598,14 @@ function makeWasmCore(instance, systemName) {
           log('raster GPU PS1: desligando sem baixar a VRAM ' +
             '(download falhou) — CPU segue com a VRAM anterior');
       }
+      if (!on && appliedRasterKind === 12) {
+        var postedPsp = pspCopyAndPost(ex);
+        var downloadedPsp = postedPsp &&
+          pspRequestDownload(ex, postedPsp.seq);
+        if (!downloadedPsp)
+          log('raster GPU PSP: desligando sem baixar a VRAM ' +
+            '(download falhou) — CPU segue com a VRAM anterior');
+      }
       var applied = ex.emu_gpu_raster_set_enabled(on ? 1 : 0) === 1;
       var kind = typeof ex.emu_gpu_raster_kind === 'function'
         ? ex.emu_gpu_raster_kind() | 0 : 0;
@@ -530,10 +615,16 @@ function makeWasmCore(instance, systemName) {
           reason: 'raster GPU do PS1 indisponível: ps1-raster.js ' +
             'ausente no pacote — segue CPU wasm' };
       }
+      if (on && kind === 12 && typeof PspRaster === 'undefined') {
+        ex.emu_gpu_raster_set_enabled(0);
+        return { applied: false, kind: 0,
+          reason: 'raster GPU do PSP indisponível: psp-raster.js ' +
+            'ausente no pacote — segue CPU wasm' };
+      }
       return { applied: applied, kind: applied ? kind : 0,
         reason: applied || !on ? ''
-          : 'raster GPU pendente neste sistema (fila: NDS/N64/PS2/PSP; ' +
-            'SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn prontos)' };
+          : 'raster GPU pendente neste sistema (fila: N64/PS2/NDS; ' +
+            'SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn/PSP prontos)' };
     },
     setTouch: function (down, x, y) {
       if (typeof ex.emu_set_touch === 'function') {
@@ -587,6 +678,26 @@ function makeWasmCore(instance, systemName) {
           if (typeof ex.emu_gpu_raster_set_enabled === 'function')
             ex.emu_gpu_raster_set_enabled(0);
           postRasterStatus('estado do raster GPU PS1 não veio ' +
+            'do core — voltando p/ raster CPU wasm');
+        }
+      } else if (rasterApplied && !npPlaying &&
+          appliedRasterKind === 12) {
+        /* PSP: quadro gravado do GE na fila ordenada (não no
+           SAB); header [13] = seq p/ a main casar com a fila.
+           Falha ao copiar = volta p/ CPU declarado do próximo
+           quadro (este sai com o fb anterior). */
+        var postedPsp2 = pspCopyAndPost(ex);
+        if (postedPsp2) {
+          gpuKind = 12;
+          gpuStateBytes = postedPsp2.seq;
+          w = postedPsp2.state.width;
+          h = postedPsp2.state.height;
+        } else {
+          rasterApplied = false;
+          appliedRasterKind = 0;
+          if (typeof ex.emu_gpu_raster_set_enabled === 'function')
+            ex.emu_gpu_raster_set_enabled(0);
+          postRasterStatus('estado do raster GPU PSP não veio ' +
             'do core — voltando p/ raster CPU wasm');
         }
       } else if (rasterApplied && !npPlaying &&
@@ -867,6 +978,14 @@ function step() {
             waitedMs += 50;
           }
         }
+        if (rasterApplied && appliedRasterKind === 12 && header) {
+          var waitedMsPsp = 0;
+          while (pspSeq - Atomics.load(header, 26) > 12 &&
+                 waitedMsPsp < 1000) {
+            Atomics.wait(header, 26, Atomics.load(header, 26), 50);
+            waitedMsPsp += 50;
+          }
+        }
         if (core.setTouch) {
           core.setTouch(Atomics.load(input, 6) !== 0,
             Atomics.load(input, 7), Atomics.load(input, 8));
@@ -927,6 +1046,7 @@ self.onmessage = async function (ev) {
       appliedRasterKind = 0;
       ps1SentGen = 0; // jogo novo: base da VRAM sobe de novo
       post('ps1-reset', { seq: ps1Seq }); // main limpa a fila
+      post('psp-reset', { seq: pspSeq }); // idem PSP (kind 12)
       rasterStaticSentGen = 0; // jogo novo: estáticos de novo
       system = msg.system || 'snes';
       audioWrite = 0;
@@ -939,6 +1059,7 @@ self.onmessage = async function (ev) {
       Atomics.store(header, 13, 0);
       Atomics.store(header, 14, 0);
       Atomics.store(header, 16, 0); // sync PS1 ocioso
+      Atomics.store(header, 27, 0); // sync PSP ocioso
       Atomics.store(header, 18, 0); // disco sob demanda ocioso
       frameWriteOpen = false;
       Atomics.store(header, 25, 0); // seqlock par: nenhum quadro em escrita

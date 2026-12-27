@@ -295,17 +295,25 @@
       var ctl = new AbortController();
       opts.signal = ctl.signal;
       var timer = setTimeout(function () { ctl.abort(); }, timeoutMs);
-      return fetchFn(url, opts).then(function (r) {
+      return fetchFn.call(global, url, opts).then(function (r) {
         clearTimeout(timer); return r;
       }, function (e) { clearTimeout(timer); throw e; });
     }
-    return fetchFn(url, opts);
+    return fetchFn.call(global, url, opts);
   }
 
   async function resolveServerBios(opts) {
     var system = opts.system;
     var label = systemLabel(system);
-    var fetchFn = opts.fetchFn;
+    /* fetchFn injetado solto (fetch nativo) exige receptor
+       global — fetchWithTimeout chama com .call(global,...),
+       igual ao disc-range.js. Não-função = sem rede (erro
+       claro no fluxo), nunca TypeError cru. */
+    var fetchFn = typeof opts.fetchFn === 'function'
+      ? opts.fetchFn
+      : function () {
+          return Promise.reject(new Error('fetch indisponível'));
+        };
     var store = opts.store;
     var progress = opts.onProgress || function () {};
     var timeoutMs = opts.timeoutMs == null ? 30000 : opts.timeoutMs;

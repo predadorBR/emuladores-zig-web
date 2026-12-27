@@ -9,7 +9,7 @@
  *
  * Dois eixos independentes (gpu-raster.js):
  *   F9       = raster: CPU wasm ⇄ GPU WebGPU compute (SNES/NES/Mega
- *              Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn
+ *              Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn/PSP
  *              prontos, demais na fila (N64 próximo); padrão
  *              GPU onde existe). Ligado, o core não rasteriza na CPU:
  *              o estado por scanline vem do worker/SAB (ou direto, no
@@ -17,7 +17,9 @@
  *              PS1 é exceção: primitivas gravadas variáveis vêm na
  *              fila ordenada do worker (ps1-raster.js, VRAM
  *              persistente na GPU; exige worker+SAB — single-thread
- *              declara CPU). Saturn: LineJob do VDP2 por linha +
+ *              declara CPU). PSP idem: quadro gravado do GE na
+ *              fila ordenada (psp-raster.js, VRAM/pool/CLUT
+ *              persistentes; desligar o F9 baixa a VRAM). Saturn: LineJob do VDP2 por linha +
  *              snapshots VRAM/CRAM/LUT/FB do VDP1 (estado ~1,1 MiB
  *              no SAB; single-thread declara CPU). Onde não
  *              existe, F9 declara e não mexe
@@ -166,10 +168,12 @@ const EXT_SYSTEM = {
   nes: 'nes', smc: 'snes', sfc: 'snes', fig: 'snes',
   md: 'megadrive', gen: 'megadrive', smd: 'megadrive',
   n64: 'n64', z64: 'n64', v64: 'n64',
-  pbp: 'psp', cso: 'psp', elf: 'psp', prx: 'psp',
   nds: 'nds'
-  // .iso/.cue/.bin/.chd/.zip são ambíguos (PS1/Saturn/PS2/arcade):
-  // caem no sistema escolhido no seletor, ou ps1 se estiver em Automático.
+  // Disco (.iso/.cue/.bin/.cso/.pbp/.elf/.prx/.zip) NÃO se
+  // classifica por extensão nem pasta: PSP é pelo conteúdo
+  // (disc-classify.js: ISO9660 PSP_GAME/UMD_DATA.BIN, magic
+  // CISO/\0PBP/ELF); o resto ambíguo cai no seletor, ou ps1
+  // declarado em Automático (core confere PS2/Saturn/PS1).
 };
 
 /* bits de botão (contrato com emu_set_input do core) */
@@ -222,7 +226,7 @@ const GR = window.GpuRaster || (() => {
   return {
     KIND: { none: 0, snes: 1, nes: 2, megadrive: 3, galaga: 4,
             neogeo: 5, capcom: 6, konami: 7, umk3: 8, ps1: 9,
-            saturn: 10 },
+            saturn: 10, psp: 12 },
     RASTER_READY: ['SNES', 'NES', 'Mega Drive', 'Galaga',
                    'Neo Geo', 'Capcom CPS1', 'Konami', 'UMK3', 'PS1'],
     RASTER_QUEUE: [],
@@ -279,7 +283,8 @@ function rasterKindForSystem(system) {
     : system === 'konami' ? GR.KIND.konami
     : system === 'umk3' ? GR.KIND.umk3
     : system === 'ps1' ? GR.KIND.ps1
-    : system === 'saturn' ? GR.KIND.saturn : GR.KIND.none;
+    : system === 'saturn' ? GR.KIND.saturn
+    : system === 'psp' ? GR.KIND.psp : GR.KIND.none;
 }
 /* Raster GPU do PS1 (kind=9): módulo próprio ps1-raster.js
  * (VRAM persistente + primitivas gravadas, fila ordenada do
@@ -293,6 +298,21 @@ function ps1Ack(seq) {
   if (workerHost.header) {
     Atomics.store(workerHost.header, 15, seq | 0);
     Atomics.notify(workerHost.header, 15);
+  }
+}
+/* Raster GPU do PSP (kind=12): módulo próprio psp-raster.js
+ * (quadro gravado do GE + VRAM/pool/CLUT persistentes, fila
+ * ordenada do worker). Sem o arquivo, PSP segue CPU wasm
+ * declarado. Ack no header[26] (contrato em worker.js). */
+const PSPR = window.PspRaster || null;
+let pspRaster = null;
+let pspRasterError = '';
+let pspQueue = [];
+let pspLastFrame = null;
+function pspAck(seq) {
+  if (workerHost.header) {
+    Atomics.store(workerHost.header, 26, seq | 0);
+    Atomics.notify(workerHost.header, 26);
   }
 }
 
@@ -1296,7 +1316,8 @@ function activePresenter() { return presenters[state.activePresenterId]; }
 let gpuRaster = null;
 let gpuRasterError = '';
 function webgpuRasterAvailable(system) {
-  const inst = system === 'ps1' ? ps1Raster : gpuRaster;
+  const inst = system === 'ps1' ? ps1Raster
+    : system === 'psp' ? pspRaster : gpuRaster;
   return !!(inst && !inst.lost &&
     presenters.webgpu && presenters.webgpu.ok);
 }
@@ -1312,6 +1333,11 @@ function webgpuRasterReason(system) {
   if (system === 'ps1' && ps1RasterError)
     return 'WebGPU presente, mas o raster GPU do PS1 falhou ' +
       'ao criar (' + ps1RasterError + ')';
+  if (system === 'psp' && !PSPR)
+    return 'psp-raster.js ausente no pacote (raster do PSP)';
+  if (system === 'psp' && pspRasterError)
+    return 'WebGPU presente, mas o raster GPU do PSP falhou ' +
+      'ao criar (' + pspRasterError + ')';
   if (gpuRasterError)
     return 'WebGPU presente, mas o raster GPU falhou ao criar (' +
       gpuRasterError + ')';
@@ -1337,6 +1363,15 @@ function rasterAvailabilityFor(system) {
   }
   /* Saturn: estado do raster (~1,1 MiB/quadro) viaja no SAB
      do worker; single-thread declara CPU wasm. */
+  /* PSP: desligar o F9 baixa a VRAM da GPU bloqueando o
+     worker (Atomics.wait) — single-thread declara CPU wasm,
+     igual ao PS1. */
+  if (system === 'psp' && state.threadMode === 'single') {
+    return { available: false, code: 'psp-single',
+      reason: 'raster GPU do PSP exige worker+SAB (download ' +
+        'de VRAM ao desligar o F9 é bloqueante); ' +
+        'single-thread segue CPU wasm' };
+  }
   if (system === 'saturn' && state.threadMode === 'single') {
     return { available: false, code: 'saturn-single',
       reason: 'raster GPU do Saturn exige worker+SAB (estado ' +
@@ -1556,6 +1591,25 @@ async function initPresenters() {
       console.log('[raster GPU PS1] indisponível:', ps1RasterError);
     }
   }
+  /* Raster do PSP (kind=12, módulo psp-raster.js) sobre o
+     mesmo device/canvas; falha isolada: só o PSP fica CPU. */
+  pspRaster = null;
+  pspRasterError = '';
+  if (presenters.webgpu.ok && PSPR && PSPR.PspRaster) {
+    try {
+      pspRaster = await PSPR.PspRaster.create({
+        device: presenters.webgpu.device,
+        context: presenters.webgpu.context,
+        format: presenters.webgpu.format,
+        presentWgsl: GR.PRESENT_WGSL,
+        viewportRect: GR.viewportRect
+      });
+    } catch (e) {
+      pspRaster = null;
+      pspRasterError = e && e.message ? e.message : String(e);
+      console.log('[raster GPU PSP] indisponível:', pspRasterError);
+    }
+  }
   refreshAxesForSystem(state.system);
   applyPresentation();
   return choice;
@@ -1585,7 +1639,7 @@ function applyPresentation() {
     els.btnRaster.setAttribute('aria-pressed',
       state.axes.raster === 'gpu' ? 'true' : 'false');
     els.btnRaster.title = 'F9 — alterna SÓ o raster: CPU wasm ⇄ ' +
-      'GPU WebGPU (compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn prontos; ' +
+      'GPU WebGPU (compute, SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn/PSP prontos; ' +
       'demais ' +
       'na fila). Não mexe na apresentação' +
       (state.axes.rasterAvailable ? ''
@@ -1632,6 +1686,8 @@ function handlePresenterLost(id, reason) {
     gpuRaster = null;
     ps1Raster = null; // mesmo device: VRAM do PS1 se perdeu
     ps1Queue = [];
+    pspRaster = null; // mesmo device: VRAM/pools do PSP se perderam
+    pspQueue = [];
     forceRasterCpu('raster GPU indisponível: ' + reason);
     sendRasterToCore(); // core volta a rasterizar na CPU
     rasterMsg = ' · raster voltou p/ CPU wasm [F9]';
@@ -1708,6 +1764,9 @@ function presentGpuFrame(frame) {
      ocupado só adia a apresentação, comandos acumulam). */
   if (gpuState && gpuState.kind === GR.KIND.ps1) {
     return presentPs1Frame(frame);
+  }
+  if (gpuState && gpuState.kind === GR.KIND.psp) {
+    return presentPspFrame(frame);
   }
   if (!gpuRaster || gpuRaster.lost) {
     forceRasterCpu('raster GPU indisponível: ' +
@@ -1894,6 +1953,109 @@ async function handlePs1Sync(msg) {
     finish(2);
   } catch (e) {
     console.log('[raster GPU PS1] sync falhou:', e.message);
+    finish(3);
+  }
+}
+
+/* PSP (kind=12): fila ordenada do quadro gravado do GE
+ * (pspQueue) sobre VRAM/pool/CLUT persistentes — espelho do
+ * presentPs1Frame: sem readback no WebGPU, readback declarado
+ * fora dele (fila nunca se perde). */
+function presentPspFrame(frame) {
+  if (!pspRaster || pspRaster.lost) {
+    pspQueue = [];
+    forceRasterCpu('raster GPU do PSP indisponível: ' +
+      (pspRasterError || 'device WebGPU perdido') +
+      ' — segue CPU wasm');
+    sendRasterToCore();
+    setStatus(state.rasterNote + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId));
+    return null;
+  }
+  if (!GR.needsReadback(state.axes, state.activePresenterId)) {
+    try {
+      const frames = pspQueue.splice(0);
+      if (!frames.length) frames.push(frame.gpuState); // repintar
+      const dst = presentationDstSize();
+      const r = pspRaster.presentQueue(frames,
+        { dstW: dst.w, dstH: dst.h, stretch: state.stretch });
+      pspAck(pspRaster.appliedSeq);
+      state.lastFrame = { type: 'gpu', gpuState: frame.gpuState,
+        w: r.width, h: r.height };
+      return { renderMs: r.renderMs, renderKind: r.renderKind,
+        apresMs: r.apresMs, apresKind: 'escala+blit WebGPU',
+        readbackMs: null };
+    } catch (e) {
+      pspQueue = [];
+      forceRasterCpu('raster GPU do PSP falhou (' +
+        (e && e.message ? e.message : e) + ') — segue CPU wasm');
+      sendRasterToCore();
+      setStatus(state.rasterNote + ' · apresentação intacta: ' +
+        GR.presenterLabel(state.axes, state.activePresenterId));
+      return null;
+    }
+  }
+  if (readbackInFlight) { state.readbackSkipped++; return null; }
+  readbackInFlight = true;
+  const token = state.frameToken;
+  const frames = pspQueue.splice(0);
+  if (!frames.length) frames.push(frame.gpuState);
+  const emuMs = frame.emuUs / 1000;
+  const promise = pspRaster.rasterizeQueueToCpu(frames);
+  pspAck(pspRaster.appliedSeq);
+  promise.then((rb) => {
+    readbackInFlight = false;
+    if (token !== state.frameToken) return;
+    const apres = presentFrame(rb.fb, rb.width, rb.height);
+    state.fbW = rb.width;
+    state.fbH = rb.height;
+    state.lastFrame = { type: 'fb', fb: rb.fb,
+      w: rb.width, h: rb.height };
+    state.emuMs = ema(state.emuMs, emuMs, 0.12);
+    state.renderMs = ema(state.renderMs,
+      rb.renderMs + rb.readbackMs, 0.12);
+    state.renderKind = rb.renderKind;
+    state.readbackMs = state.readbackMs === null
+      ? rb.readbackMs : ema(state.readbackMs, rb.readbackMs, 0.12);
+    state.apresMs = ema(state.apresMs, apres.ms, 0.12);
+    state.apresKind = apres.kind;
+  }).catch((e) => {
+    readbackInFlight = false;
+    forceRasterCpu('readback do raster GPU do PSP falhou (' +
+      (e && e.message ? e.message : e) + ') — segue CPU wasm');
+    sendRasterToCore();
+    setStatus(state.rasterNote + ' · apresentação intacta: ' +
+      GR.presenterLabel(state.axes, state.activePresenterId));
+  });
+  return null;
+}
+
+/* Sync do PSP pedido pelo worker (desligar o F9): aplica a
+ * fila até o seq pedido e baixa a VRAM (2 MiB) p/ a região
+ * do fb do SAB, acordando o worker (header [27]: 2 pronto /
+ * 3 falhou, id em [28]). */
+async function handlePspSync(msg) {
+  const header = workerHost.header;
+  const finish = (code) => {
+    if (!header) return;
+    if (Atomics.load(header, 28) === (msg.id | 0)) {
+      Atomics.store(header, 27, code);
+      Atomics.notify(header, 27);
+    }
+  };
+  try {
+    if (!pspRaster || pspRaster.lost || !workerHost.fbSab)
+      throw new Error('raster PSP indisponível p/ sync');
+    const frames = [];
+    while (pspQueue.length && pspQueue[0].seq <= msg.seq)
+      frames.push(pspQueue.shift());
+    if (frames.length) pspRaster.applyQueue(frames, false);
+    pspAck(pspRaster.appliedSeq);
+    const bytes = await pspRaster.downloadVram();
+    workerHost.fbSab.set(bytes);
+    finish(2);
+  } catch (e) {
+    console.log('[raster GPU PSP] sync falhou:', e.message);
     finish(3);
   }
 }
@@ -2595,6 +2757,13 @@ function makeWasmCoreHere(instance, system, host) {
           reason: 'raster GPU do PS1 exige worker+SAB (sync de ' +
             'VRAM bloqueante); single-thread segue CPU wasm' };
       }
+      if (on && system === 'psp') {
+        rasterApplied = false;
+        return { applied: false, kind: 0,
+          reason: 'raster GPU do PSP exige worker+SAB (download ' +
+            'de VRAM ao desligar o F9 é bloqueante); ' +
+            'single-thread segue CPU wasm' };
+      }
       rasterApplied = ex.emu_gpu_raster_set_enabled(on ? 1 : 0) === 1;
       const kind = typeof ex.emu_gpu_raster_kind === 'function'
         ? ex.emu_gpu_raster_kind() | 0 : 0;
@@ -2835,6 +3004,33 @@ const workerHost = {
         handlePs1Sync(msg);
       } else if (msg.type === 'disc-range') {
         handleDiscRangeRead(msg);
+      } else if (msg.type === 'psp-frame') {
+        /* Quadro gravado do GE (kind=12) na fila ordenada; o
+           header do SAB só anuncia seq/dims/tempos. Oom do
+           gravador: aplica o que veio e volta p/ CPU
+           declarado (worker baixa a VRAM ao desligar). */
+        const frame = { kind: GR.KIND.psp, seq: msg.seq,
+          gen: msg.gen, width: msg.width, height: msg.height,
+          disp: msg.disp, oom: msg.oom };
+        for (const n of ['cmd', 'prims', 'states', 'tileStart',
+            'tileList', 'xfer', 'texData', 'texUp', 'clutData',
+            'clutUp']) frame[n] = new Uint32Array(msg[n]);
+        pspQueue.push(frame);
+        pspLastFrame = frame;
+        if (msg.oom && state.axes.raster === 'gpu') {
+          forceRasterCpu('raster GPU do PSP: gravador do GE ' +
+            'sem memória — segue CPU wasm');
+          sendRasterToCore();
+          setStatus(state.rasterNote + ' · apresentação intacta: ' +
+            GR.presenterLabel(state.axes, state.activePresenterId));
+        }
+      } else if (msg.type === 'psp-sync') {
+        handlePspSync(msg);
+      } else if (msg.type === 'psp-reset') {
+        pspQueue = [];
+        pspLastFrame = null;
+        if (pspRaster) pspRaster.invalidate();
+        pspAck(msg.seq || 0); // destrava o backpressure
       } else if (msg.type === 'ps1-reset') {
         ps1Queue = [];
         ps1LastFrame = null;
@@ -2977,17 +3173,20 @@ const workerHost = {
         state.lastFrameSeq = seq;
         return null;
       }
-      if (rasterKind === GR.KIND.ps1) {
-        /* PS1: [13] = seq na fila de primitivas (postMessage).
+      if (rasterKind === GR.KIND.ps1 ||
+          rasterKind === GR.KIND.psp) {
+        /* PS1/PSP: [13] = seq na fila ordenada (postMessage).
            Se a mensagem ainda não chegou, espera o próximo
            rAF sem consumir o seq do SAB. Metadados só valem
            com o seqlock estável, igual aos outros kinds. */
-        const ps1Seq = Atomics.load(this.header, 13) | 0;
+        const queueSeq = Atomics.load(this.header, 13) | 0;
         if (!stable()) continue;
-        if (!ps1LastFrame || ps1LastFrame.seq < ps1Seq)
+        const lastQ = rasterKind === GR.KIND.ps1
+          ? ps1LastFrame : pspLastFrame;
+        if (!lastQ || lastQ.seq < queueSeq)
           return null;
         state.lastFrameSeq = seq;
-        return { fb: this.staging, w, h, gpuState: ps1LastFrame,
+        return { fb: this.staging, w, h, gpuState: lastQ,
                  rasterKind, ...meta, renderUs: 0 };
       }
       const stateBytes = rasterKind
@@ -3096,9 +3295,16 @@ function wasmUrlsFor(system) {
   }
   return urls;
 }
-function detectSystem(fileName) {
+function detectSystem(fileName, bytes) {
   const chosen = els.selSystem.value;
   if (chosen !== 'auto') return chosen;
+  /* Conteúdo antes de extensão: .iso de PSP do explorador
+     local era classificado ps1 (extensão ambígua) e a casca
+     pedia BIOS de PS1/overlay errado, mesmo o core farejando.
+     PSP_GAME/UMD_DATA.BIN na raiz ISO9660 (ou magic CSO/PBP)
+     decide — qualquer nome/pasta. */
+  if (bytes && window.DiscClassify &&
+      DiscClassify.isPspImage(bytes, fileName)) return 'psp';
   const ext = (fileName.split('.').pop() || '').toLowerCase();
   return EXT_SYSTEM[ext] || 'ps1'; // ambíguo (.iso/.bin/.zip): PS1 é o palpite declarado
 }
@@ -3207,6 +3413,9 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
   ps1Queue = [];
   ps1LastFrame = null;
   if (ps1Raster) ps1Raster.invalidate();
+  pspQueue = [];
+  pspLastFrame = null;
+  if (pspRaster) pspRaster.invalidate();
   els.btnPause.textContent = '⏸ Pausar';
   setStatus('abrindo ' + name + ' [' + system + ']…');
 
@@ -3301,9 +3510,11 @@ async function openGameFile(file, forcedSystem) {
       'Use um jogo menor ou o PC/Android.');
     return;
   }
-  const system = forcedSystem || detectSystem(file.name);
   const bytes = COMPAT ? await COMPAT.readBlobBytes(file)
     : new Uint8Array(await file.arrayBuffer());
+  /* Classifica DEPOIS de ler: disco é pelo conteúdo, não pelo
+     nome (ver detectSystem/disc-classify.js). */
+  const system = forcedSystem || detectSystem(file.name, bytes);
   await openGameBytes(file.name, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), system);
 }
 
@@ -3519,6 +3730,17 @@ async function loadCatalog() {
     renderCatalog();
   }
 }
+/* Erro cru do fetch do navegador em pt-BR p/ a tela, com o
+   detalhe original entre colchetes p/ diagnóstico. */
+function friendlyFetchError(e) {
+  const msg = String((e && e.message) || e || '');
+  if (/failed to fetch|illegal invocation|networkerror|load failed/i
+      .test(msg)) {
+    return 'falha de rede ou servidor inacessível — confira a ' +
+      'conexão e se o servidor de jogos está no ar [' + msg + ']';
+  }
+  return msg;
+}
 async function fetchWithProgress(url, label) {
   setStage('baixar-jogo');
   diagLog('baixando jogo: ' + label);
@@ -3651,6 +3873,34 @@ async function openCatalogDiscRange(game, bios) {
     } else {
       const reader = mkReader(game.rom, game.size || 0);
       await reader.probe();
+      /* Conteúdo decide, não core/pasta/extensão do catálogo:
+         servidor antigo classifica .iso de PSP como ps1.
+         Sonda Range mínima (magic+PVD+raiz, contada nos
+         contadores) e corrige p/ psp antes de abrir — sem
+         baixar o arquivo. BIOS de PS1 já resolvida é
+         descartada na correção. */
+      if (game.system !== 'psp' && window.DiscClassify) {
+        const fileName0 = game.rom.split('/').pop();
+        const isPsp = await DiscClassify.probePspImage(
+          (off, len) => off >= reader.total
+            ? Promise.resolve(new Uint8Array(0))
+            : reader.read(off, Math.min(len, reader.total - off)),
+          fileName0);
+        if (isPsp) {
+          diagLog('catálogo dizia ' + game.system + ', conteúdo é PSP' +
+            ' (PSP_GAME/UMD_DATA.BIN ou magic): corrigindo p/ psp');
+          game.system = 'psp';
+          game.core = 'psp';
+          state.discRange.system = 'psp';
+          bios = null;
+          setStatus('conteúdo é PSP (o catálogo dizia outro sistema): ' +
+            'abrindo como PSP sob demanda…');
+        } else {
+          const unsupported =
+            DiscRange.unsupportedFormatReason(game.system, game.rom);
+          if (unsupported) throw new Error(unsupported);
+        }
+      }
       tracks.push({ reader, isAudio: false, pregap: 0 });
     }
     const fileName = game.rom.split('/').pop();
@@ -3713,8 +3963,13 @@ async function openCatalogGame(game) {
        iPhone antigo/iOS 15) não há leitura bloqueante: baixar
        inteiro só com escolha explícita e dentro do teto. */
     if (window.DiscRange && DiscRange.isDiscSystem(game.system)) {
-      const unsupported =
-        DiscRange.unsupportedFormatReason(game.system, game.rom);
+      /* CHD bloqueia já; CSO/PBP com core != psp pode ser PSP
+         mal classificado — a sonda de conteúdo no
+         openCatalogDiscRange decide (e só então declara o
+         formato não suportado, se não for PSP). */
+      const unsupported = /\.chd$/i.test(game.rom)
+        ? DiscRange.unsupportedFormatReason(game.system, game.rom)
+        : null;
       if (unsupported) {
         setStatus('erro: ' + unsupported);
         els.dropzone.hidden = false;
@@ -3765,9 +4020,20 @@ async function openCatalogGame(game) {
     state.currentRom = game.rom;
     buffer = await fetchWithProgress(romUrl(rom), game.name);
     const fileName = rom.split('/').pop();
+    /* Download inteiro (single-thread): conteúdo corrige o
+       core do catálogo igual ao sob demanda. */
+    if (game.system !== 'psp' && window.DiscClassify &&
+        DiscClassify.isPspImage(new Uint8Array(buffer), fileName)) {
+      diagLog('catálogo dizia ' + game.system +
+        ', conteúdo é PSP: corrigindo p/ psp');
+      game.system = 'psp';
+      game.core = 'psp';
+      bios = null;
+    }
     await openGameBytes(fileName, buffer, game.system, bios);
   } catch (e) {
-    setStatus('erro ao baixar ' + game.name + ': ' + e.message);
+    setStatus('erro ao baixar ' + game.name + ': ' +
+      friendlyFetchError(e));
     els.dropzone.hidden = false;
   } finally {
     catalog.downloading = null;
@@ -4015,7 +4281,7 @@ function toggleRasterAxis() {
   }
   const av = rasterAvailabilityFor(state.system);
   if (!av.available && state.axes.raster === 'cpu' &&
-      av.code === 'ps1-single') {
+      (av.code === 'ps1-single' || av.code === 'psp-single')) {
     setStatus(av.reason + ' · apresentação intacta: ' +
       GR.presenterLabel(state.axes, state.activePresenterId) +
       ' [Shift+F9]');

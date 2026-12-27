@@ -1,8 +1,9 @@
 /* Emuladores Zig — rasterização GPU de verdade na web
  * (SNES + NES + Mega Drive + Galaga + Neo Geo + Capcom CPS1 +
- * Konami + UMK3 + PS1 + Saturn;
- * fila abaixo). O PS1 (kind=9, VRAM persistente + primitivas
- * gravadas) mora no módulo próprio ps1-raster.js; aqui ficam
+ * Konami + UMK3 + PS1 + Saturn + PSP;
+ * fila abaixo). O PS1 (kind=9) e o PSP (kind=12, GE gravado),
+ * VRAM persistente + primitivas, moram nos módulos próprios
+ * ps1-raster.js/psp-raster.js; aqui ficam
  * só o kind, a lista de prontos/fila e os eixos F9/Shift+F9
  * compartilhados.
  *
@@ -200,23 +201,22 @@
 
   var KIND = { none: 0, snes: 1, nes: 2, megadrive: 3, galaga: 4,
                neogeo: 5, capcom: 6, konami: 7, umk3: 8, ps1: 9,
-               saturn: 10 };
+               saturn: 10, psp: 12 }; // 11 reservado p/ NDS
   var KIND_NAME = { 0: 'nenhum', 1: 'snes', 2: 'nes', 3: 'megadrive',
                     4: 'galaga', 5: 'neogeo', 6: 'capcom',
-                    7: 'konami', 8: 'umk3', 9: 'ps1', 10: 'saturn' };
+                    7: 'konami', 8: 'umk3', 9: 'ps1', 10: 'saturn', 12: 'psp' };
 
   /* Fila do raster GPU web. Prontos: SNES/NES/Mega Drive/
    * Galaga/Neo Geo/Capcom CPS1/Konami/UMK3 (todos os arcades)
-   * + PS1 (módulo ps1-raster.js).
-   * Pendentes: os consoles N64/PS2/PSP (GE)
+   * + PS1 (ps1-raster.js) + Saturn + PSP (psp-raster.js).
+   * Pendentes: os consoles N64/PS2
    * (inventário em web/tests/gpu-raster-proof.md). */
   var RASTER_READY = ['SNES', 'NES', 'Mega Drive', 'Galaga',
                       'Neo Geo', 'Capcom CPS1', 'Konami', 'UMK3',
-                      'PS1', 'Saturn'];
+                      'PS1', 'Saturn', 'PSP'];
   var RASTER_QUEUE = [
     { id: 'n64', label: 'N64' },
     { id: 'ps2', label: 'PS2' },
-    { id: 'psp', label: 'PSP' },
     { id: 'nds', label: 'NDS' } // kind 11 reservado; F9 declara CPU wasm
   ];
   function readyText() { return RASTER_READY.join('/'); }
@@ -340,6 +340,13 @@
       // ordenada com ack; readStateFromWasm/packState daqui
       // não se aplicam, worker usa Ps1Raster.readStateFromWasm)
       width: 640, maxHeight: 480, buffers: [], variable: true
+    },
+    12: { // PSP (480x272; quadro gravado do GE + VRAM/pool/
+      // CLUT persistentes — módulo psp-raster.js, estado
+      // VARIÁVEL por quadro fora do SAB, fila postMessage
+      // ordenada com ack; readStateFromWasm/packState daqui
+      // não se aplicam, worker usa PspRaster.readStateFromWasm)
+      width: 480, height: 272, buffers: [], variable: true
     }
   };
 
@@ -364,7 +371,7 @@
     if (!ex || typeof ex.emu_gpu_raster_kind !== 'function') return null;
     var kind = ex.emu_gpu_raster_kind() | 0;
     if (!supportsKind(kind)) return null;
-    if (STATE_LAYOUT[kind].variable) return null; // PS1: ps1-raster.js
+    if (STATE_LAYOUT[kind].variable) return null; // PS1/PSP: módulo próprio
     var width = ex.emu_gpu_raster_width() | 0;
     var height = ex.emu_gpu_raster_height() | 0;
     var count = ex.emu_gpu_raster_buffer_count() | 0;
