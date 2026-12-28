@@ -2813,9 +2813,10 @@ const netplayUi = {
         requestDelay: (frames) => workerHost.worker.postMessage(
           { type: 'np-delay', frames })
       };
-      opts.onCorePacket = (bytes) => {
+      opts.onCorePacket = (bytes, from) => {
         const copy = new Uint8Array(bytes);
-        workerHost.worker.postMessage({ type: 'np-in', bytes: copy }, [copy.buffer]);
+        workerHost.worker.postMessage(
+          { type: 'np-in', bytes: copy, from: from || 0 }, [copy.buffer]);
       };
     } else {
       // Single-thread: core resolvido na hora — guest sem jogo só
@@ -3465,8 +3466,16 @@ const workerHost = {
         }
       } else if (msg.type === 'np-out') {
         if (netplayUi.session) netplayUi.session.sendPacket(new Uint8Array(msg.bytes));
+      } else if (msg.type === 'np-sync-out') {
+        if (netplayUi.session) netplayUi.session.sendSync(
+          msg.toMask, new Uint8Array(msg.bytes));
       } else if (msg.type === 'np-stats') {
-        if (netplayUi.session) netplayUi.session.noteCoreStats(msg.stats);
+        if (netplayUi.session) {
+          netplayUi.session.noteCoreStats(msg.stats);
+          if (msg.stats && msg.stats.sync) netplayUi.session._noteSyncPhase(
+            msg.stats.sync.phase, msg.stats.sync.progress,
+            msg.stats.sync.target);
+        }
       } else if (msg.type === 'np-error') {
         if (netplayUi.session) netplayUi.session.noteCoreError(msg.code);
       } else if (msg.type === 'log') {

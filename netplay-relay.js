@@ -737,6 +737,17 @@ function attachNetplayRelay(server, opts) {
 
     socket.on('data', parser);
     socket.on('error', function () { closeConn(conn, 1011, 'erro de socket'); });
+    // Socket de upgrade HTTP é half-open: cliente que fecha o
+    // TCP sem frame close (desktop/Android ao desconectar,
+    // processo morto) emite 'end', não 'close' — sem isto o
+    // slot ficava ocupado, o host nunca recebia peer-left e
+    // substituto não entrava (sala cheia fantasma até o TTL).
+    socket.on('end', function () {
+      clearInterval(idleTimer);
+      conns.delete(conn); lobby.delete(conn);
+      if (!conn.closed) { conn.closed = true; leaveRoom(conn, 'close'); }
+      try { socket.destroy(); } catch (e) { /* já morto */ }
+    });
     socket.on('close', function () {
       clearInterval(idleTimer);
       conns.delete(conn);
