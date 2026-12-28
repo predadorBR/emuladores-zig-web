@@ -454,16 +454,6 @@ function npReply(id, value, transfer) {
   var msg = { type: 'np-reply', id: id, value: value };
   if (transfer) self.postMessage(msg, transfer); else post('np-reply', msg);
 }
-function npDrainSync() {
-  var np = core && core.netplay;
-  if (!np || !np.syncPump) return;
-  var pumped = np.syncPump();
-  if (!pumped) return;
-  pumped.out.forEach(function (m) {
-    self.postMessage({ type: 'np-sync-out', toMask: m.toMask, bytes: m.bytes },
-      [m.bytes.buffer]);
-  });
-}
 function npHandle(msg) {
   var np = core && core.netplay;
   try {
@@ -508,19 +498,8 @@ function npHandle(msg) {
       if (np && npPlaying) np.requestManualDelay(msg.frames);
     } else if (msg.type === 'np-in') {
       if (np && npPlaying) {
-        var bytes = new Uint8Array(msg.bytes);
-        if (typeof Netplay !== 'undefined' && Netplay.isSyncBytes(bytes)) {
-          var src = np.syncReceive(msg.from || 0, bytes);
-          npDrainSync();
-          if (src === -10) {
-            var st = np.syncStatus ? np.syncStatus() : null;
-            post('np-error', { code: src,
-              message: st && st.text ? st.text : 'sincronização falhou' });
-          }
-        } else {
-          var rc = np.receive(bytes);
-          if (rc !== 0) post('np-error', { code: rc });
-        }
+        var rc = np.receive(new Uint8Array(msg.bytes));
+        if (rc !== 0) post('np-error', { code: rc });
       }
     }
   } catch (e) {
@@ -1066,12 +1045,10 @@ function step() {
         // Lockstep: amostra o P1 local, manda o pacote p/ a main
         // enviar pelo DataChannel P2P e avança o que der.
         // 0 = stall/buffer: segura o último quadro (não publica).
-        npDrainSync();
         var pkt = core.netplay.submit(
           Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000);
-        if (pkt) self.postMessage({ type: 'np-out', bytes: pkt }, [pkt.buffer]);
+        self.postMessage({ type: 'np-out', bytes: pkt }, [pkt.buffer]);
         npRan = core.netplay.tick(3);
-        npDrainSync();
         if (++npStatsTick >= 15) {
           npStatsTick = 0;
           post('np-stats', { stats: core.netplay.stats() });

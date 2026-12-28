@@ -264,15 +264,9 @@
       playerCount: bytes[5],
       delayFrames: bytes[6],
       checkFramebuffer: bytes[7] !== 0,
-      stateSync: bytes[12] !== 0,
       systemId: view.getUint16(8, true),
       gameHash: view.getBigUint64(16, true).toString(16).padStart(16, '0')
     };
-  }
-  function isSyncBytes(bytes) {
-    return !!bytes && bytes.length >= 64 &&
-      bytes[0] === 0x4e && bytes[1] === 0x53 &&
-      bytes[2] === 0x59 && bytes[3] === 0x31; // 'NSY1'
   }
   function isHello(bytes) {
     return bytes && bytes.length >= 4 &&
@@ -419,7 +413,6 @@
           ? ex.emu_netplay_submit_at(buttons, ax || 0, ay || 0,
               (performance.now() >>> 0))
           : ex.emu_netplay_submit(buttons, ax || 0, ay || 0);
-        if (len === -9) return null; // barreira de sincronização: pausado
         if (len <= 0) throw new Error('emu_netplay_submit retornou ' + len);
         return readBytes(ex.emu_netplay_packet_ptr(), len);
       },
@@ -435,43 +428,6 @@
         }
       },
       tick: function (maxFrames) { return ex.emu_netplay_tick(maxFrames || 3); },
-      /* Barreira de sincronização por save state (NSY1): pump
-         devolve as mensagens p/ enviar ({toMask, bytes}); receive
-         entrega a que chegou de um peer. Wasm antigo: null. */
-      syncPump: function () {
-        if (typeof ex.emu_netplay_sync_pump !== 'function') return null;
-        var phase = ex.emu_netplay_sync_pump(performance.now() >>> 0);
-        var out = [];
-        for (;;) {
-          var len = ex.emu_netplay_sync_outgoing();
-          if (len <= 0) break;
-          out.push({ toMask: ex.emu_netplay_sync_to_mask(),
-            bytes: readBytes(ex.emu_netplay_sync_ptr(), len) });
-        }
-        return { phase: phase, out: out,
-          progress: ex.emu_netplay_sync_progress(),
-          target: ex.emu_netplay_sync_target() };
-      },
-      syncReceive: function (from, bytes) {
-        if (typeof ex.emu_netplay_sync_receive !== 'function') return -1;
-        var ptr = writeBytes(bytes);
-        try {
-          return ex.emu_netplay_sync_receive(from, ptr, bytes.length,
-            performance.now() >>> 0);
-        } finally {
-          if (typeof ex.emu_free === 'function') ex.emu_free(ptr, bytes.length);
-        }
-      },
-      syncStatus: function () {
-        if (typeof ex.emu_netplay_sync_status_ptr !== 'function') return null;
-        var ptr = ex.emu_netplay_sync_status_ptr();
-        var len = ex.emu_netplay_sync_status_len();
-        var bytes = readBytes(ptr, len);
-        return { phase: ex.emu_netplay_sync_phase(),
-          progress: ex.emu_netplay_sync_progress(),
-          target: ex.emu_netplay_sync_target(),
-          text: new TextDecoder().decode(bytes) };
-      },
       observeRttMs: function (ms) { ex.emu_netplay_observe_rtt(ms); },
       requestManualDelay: function (frames) { ex.emu_netplay_request_delay(frames); },
       setAdaptive: function (on) { ex.emu_netplay_set_adaptive(on ? 1 : 0); },
@@ -504,7 +460,6 @@
           rttMs: ex.emu_netplay_stat_rtt_ms(),
           desyncFrame: ex.emu_netplay_stat_desync_frame(),
           buffered: ex.emu_netplay_stat_buffered() === 1,
-          sync: this.syncStatus ? this.syncStatus() : null,
           overlay: readOverlayState(ex),
           topGear: this.topGear()
         };
@@ -1611,13 +1566,10 @@
   };
 
   /* Peer saiu. Jogando (ou host saiu): encerra como antes.
-     Antes do jogo e guest saiu — inclusive sala 2P, o caso
-     comum — a sala continua esperando outro entrar no lugar:
-     hello/start já trocados são descartados (o substituto
-     confere o jogo de novo), a vaga/progresso da transferência
-     temporária libera e o status volta p/ esperando. Guest que
-     recusou/falhou a transferência e desconectou NÃO fecha a
-     sala do host. */
+     Antes do jogo e guest saiu: a sala continua esperando outro
+     entrar no lugar — hello/start já trocados são descartados
+     (o substituto confere o jogo de novo) e a vaga da
+     transferência temporária libera. */
   NetplaySession.prototype._onPeerLeft = function (msg) {
     this._handshakeGen++;
     var left = msg.player;
@@ -1630,7 +1582,7 @@
       try { if (peer.pc) peer.pc.close(); } catch (e) { /* ok */ }
       this.peers.delete(left);
     }
-    if (this.state === 'playing' || left === 0) {
+    if (this.state === 'playing' || left === 0 || this.playerCount <= 2) {
       this._stopTimers();
       this._coreEnd();
       if (this.state !== 'error') {
@@ -1646,23 +1598,13 @@
     this._startReceived = null;
     this._helloSent = false;
     this.peers.forEach(function (p) { p.helloSent = false; });
-    var wasTransferring = this._transferGuest === left ||
-      this._pendingGameRequest === peer;
     if (this._transferGuest === left) this._transferGuest = null;
     if (this._pendingGameRequest === peer) this._pendingGameRequest = null;
     this._gameReadyPeers.delete(left);
-    if (wasTransferring) {
-      this._transfer = null;
-      try { this.onGameTransfer(null); } catch (e) { /* UI */ }
-      if (this._gameState === 'sending') this._gameState = 'idle';
-    }
-    if (this.state !== 'error') {
+    if (this.state !== 'error' && this.state !== 'transferring') {
       this._status('waiting', 'jogador ' + ((left | 0) + 1) +
-        (wasTransferring
-          ? ' saiu durante a transferência do jogo temporário'
-          : ' saiu antes de começar') +
-        ' — sala segue aberta (' + (this.peers.size + 1) + '/' +
-        this.playerCount + ' jogadores), esperando outro entrar…');
+        ' saiu antes de começar (' + (this.peers.size + 1) + '/' +
+        this.playerCount + ' jogadores) — esperando outro entrar…');
     }
     this._emitStats(true);
   };
@@ -1785,8 +1727,7 @@
         }
       } else {
         var bytes = ev.data instanceof Uint8Array ? ev.data : new Uint8Array(ev.data);
-        if (channel.label === 'game' && isSyncBytes(bytes)) self._onSyncBytes(peer.player, bytes);
-        else if (channel.label === 'game') self._onGameChunk(peer.player, bytes);
+        if (channel.label === 'game') self._onGameChunk(peer.player, bytes);
         else self._onPeerBytes(peer.player, bytes);
       }
     };
@@ -2293,14 +2234,6 @@
   };
 
   NetplaySession.prototype._onPeerBytes = function (from, bytes) {
-    if (isSyncBytes(bytes)) {
-      // Relay espalha p/ a sala: destino no bitmap[15] (ack=host).
-      var kind = bytes[4];
-      var toMask = kind === 5 ? 1 : bytes[63];
-      if (toMask && !(toMask & (1 << this.player))) return;
-      this._onSyncBytes(from != null ? from : bytes[5], bytes);
-      return;
-    }
     if (isHello(bytes)) {
       if (this.state === 'playing' || this._beginStarted) return;
       if (from == null) {
@@ -2426,7 +2359,8 @@
       }
       // game-error de outro guest não é p/ mim: ignora.
     } else if (msg.kind === 'bye') {
-      if (this.state === 'playing' || from === 0) {
+      if (this.state === 'playing' || from === 0 ||
+          this.playerCount <= 2) {
         this._stopTimers();
         this._coreEnd();
         this._status('closed', 'jogador ' + (from + 1) +
@@ -2541,7 +2475,7 @@
         ': você é o jogador ' + (self.player + 1) + ' de ' +
         self.playerCount + ', delay ' + delay +
         ' quadro(s) (' + (self.delayMode === 'auto' ? 'automático' : 'manual') +
-        ') — sincronizando pelo estado do host (host pausa, guest adota a tela dele)' +
+        ') — jogo reiniciou sincronizado' +
         (self._topGear && self._topGear.candidate
           ? ' · Top Gear fullscreen: sua câmera é o jogador ' +
             (self.player + 1) + ' (slot ' + self.player + ')'
@@ -2634,66 +2568,6 @@
     this.disconnect();
   };
 
-  /* Barreira de sincronização: mensagens NSY1 do core p/ os peers
-     (canal game do WebRTC; relay só no fallback declarado) e as
-     que chegam p/ o core (direto ou via worker). */
-  NetplaySession.prototype.sendSync = function (toMask, bytes) {
-    var self = this;
-    if (this.transport !== 'webrtc') {
-      var first = this.peers.values().next().value;
-      if (first) this._sendToPeer(first, 'inputs', bytes);
-      return;
-    }
-    this.peers.forEach(function (peer) {
-      if (toMask & (1 << peer.player)) self._sendToPeer(peer, 'game', bytes);
-    });
-  };
-  NetplaySession.prototype._onSyncBytes = function (from, bytes) {
-    if (this.remoteCore) {
-      this.onCorePacket(bytes, from);
-      return;
-    }
-    var core = this._core();
-    if (!core || !core.syncReceive) return;
-    var code = core.syncReceive(from, bytes);
-    this._drainSync();
-    if (code === -10) {
-      var st = core.syncStatus ? core.syncStatus() : null;
-      this._status('error', 'sincronização falhou: ' +
-        (st && st.text ? st.text : 'erro ' + code));
-      this.disconnect();
-    }
-  };
-  NetplaySession.prototype._drainSync = function () {
-    if (this.remoteCore) return; // worker drena e posta np-sync-out
-    var core = this._core();
-    if (!core || !core.syncPump) return;
-    var pumped = core.syncPump();
-    if (!pumped) return;
-    var self = this;
-    pumped.out.forEach(function (m) { self.sendSync(m.toMask, m.bytes); });
-    this._noteSyncPhase(pumped.phase, pumped.progress, pumped.target);
-  };
-  NetplaySession.prototype._noteSyncPhase = function (phase, progress, target) {
-    if (phase == null || phase === this._syncPhaseShown) return;
-    this._syncPhaseShown = phase;
-    var labels = ['jogando', 'host pausado aguardando sincronização',
-      'avançando até o quadro do host', 'pausado no quadro do host',
-      'recebendo estado do host', 'sincronizado, aguardando todos',
-      'aguardando o host pausar e enviar o estado',
-      'sincronização falhou'];
-    if (phase === 0) {
-      this._status('playing', 'netplay sincronizado via ' +
-        (this.transport === 'webrtc' ? 'WebRTC P2P' : 'relay (fallback declarado)') +
-        ': você é o jogador ' + (this.player + 1) + ' de ' +
-        this.playerCount + ' — mesma tela do host, controles chegando');
-    } else if (phase !== 7) {
-      this._status('handshake', 'sincronização: ' + (labels[phase] || phase) +
-        ' (quadro-alvo ' + target + ', ' + progress + '%)');
-    }
-    this._emitStats(true);
-  };
-
   /* Pacote de input local pronto (core direto ou vindo do worker):
      guarda p/ resend e manda a todos os peers pelo DataChannel. */
   NetplaySession.prototype.sendPacket = function (bytes) {
@@ -2718,21 +2592,15 @@
   NetplaySession.prototype.tickOnce = function (buttons, ax, ay) {
     var core = this._core();
     if (this.state !== 'playing' || !core) return null;
-    this._drainSync();
     try {
-      var pkt = core.submit(buttons, ax, ay);
-      if (pkt) this.sendPacket(pkt); // null = pausado na barreira
+      this.sendPacket(core.submit(buttons, ax, ay));
     } catch (e) {
       this._status('error', 'netplay: ' + e.message);
       this.disconnect();
       return null;
     }
     var ran = core.tick(3);
-    this._drainSync();
     this._coreStats = core.stats();
-    if (this._coreStats && this._coreStats.sync)
-      this._noteSyncPhase(this._coreStats.sync.phase,
-        this._coreStats.sync.progress, this._coreStats.sync.target);
     this._emitStats(false);
     return ran;
   };
@@ -2796,8 +2664,7 @@
         sha256: this._remoteGameMeta.sha256,
         transferable: this._remoteGameMeta.transferable
       } : null,
-      transfer: this._transfer,
-      sync: coreStats.sync || null
+      transfer: this._transfer
     };
     stats.overlay = overlayModel(stats);
     this.onStats(stats);
@@ -2886,7 +2753,6 @@
     roomTransportBadge: roomTransportBadge,
     decodeHello: decodeHello,
     isHello: isHello,
-    isSyncBytes: isSyncBytes,
     parseInputPacket: parseInputPacket,
     readOverlayState: readOverlayState,
     makeWasmNetplayCore: makeWasmNetplayCore,
