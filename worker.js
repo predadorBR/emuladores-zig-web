@@ -563,7 +563,17 @@ function makeWasmCore(instance, systemName) {
     /* Disco sob demanda: descritor texto (nome + fileId/total/
        isAudio/pregap por track); as leituras voltam pelo import
        emu_disc_range_read durante a abertura e o jogo. */
-    openDisc: function (descriptorBytes, biosBytes) {
+    openDisc: function (descriptorBytes, biosBytes, saveBytes) {
+      if (typeof ex.emu_set_pending_save === 'function') {
+        if (saveBytes && saveBytes.length) {
+          var sp = writeBytes(saveBytes);
+          var sst = ex.emu_set_pending_save(sp, saveBytes.length);
+          free(sp, saveBytes.length);
+          if (sst !== 0) log('emu_set_pending_save retornou ' + sst);
+        } else {
+          ex.emu_set_pending_save(0, 0);
+        }
+      }
       var sid = SYSTEM_IDS[systemName] || 0;
       if (typeof ex.emu_open_disc !== 'function')
         throw new Error('core wasm sem emu_open_disc (wasm antigo ' +
@@ -594,8 +604,11 @@ function makeWasmCore(instance, systemName) {
         throw new Error('emu_open_disc retornou ' + st + detail);
       }
     },
-    setInput: function (player, buttons, ax, ay) {
-      if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
+    setInput: function (player, buttons, ax, ay, rx, ry) {
+      if (typeof ex.emu_set_input_ex === 'function')
+        ex.emu_set_input_ex(player, buttons, ax, ay, rx || 0, ry || 0);
+      else if (typeof ex.emu_set_input === 'function')
+        ex.emu_set_input(player, buttons, ax, ay);
     },
     /* Eixo F9: pede raster GPU ao core. Aplicado só nos sistemas
        prontos (SNES/NES/Mega Drive/Galaga/Neo Geo/Capcom CPS1/Konami/UMK3/PS1/Saturn/PSP)
@@ -1070,7 +1083,7 @@ function step() {
           core.setTouch(Atomics.load(input, 6) !== 0,
             Atomics.load(input, 7), Atomics.load(input, 8));
         }
-        core.setInput(0, Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000);
+        core.setInput(0, Atomics.load(input, 0), Atomics.load(input, 1) / 1000, Atomics.load(input, 2) / 1000, Atomics.load(input, 9) / 1000, Atomics.load(input, 10) / 1000);
         core.setInput(1, Atomics.load(input, 3), Atomics.load(input, 4) / 1000, Atomics.load(input, 5) / 1000);
         r = core.runFrame();
         emulatedTotal += 1;
@@ -1159,7 +1172,8 @@ self.onmessage = async function (ev) {
         if (!core.openDisc)
           throw new Error('core sem disco sob demanda (demonstração?)');
         core.openDisc(new Uint8Array(msg.discDescriptor),
-          msg.bios ? new Uint8Array(msg.bios) : null);
+          msg.bios ? new Uint8Array(msg.bios) : null,
+          msg.save ? new Uint8Array(msg.save) : null);
       } else {
         core.open(new Uint8Array(msg.game),
           msg.bios ? new Uint8Array(msg.bios) : null,

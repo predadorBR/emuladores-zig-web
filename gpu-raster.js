@@ -13,7 +13,8 @@
  * shader WebGPU, a partir do estado por scanline exportado pelo core
  * wasm (src/frontend/web_main.zig, exports emu_gpu_raster_*):
  *
- *   SNES: VRAM 64 KiB + OAM 544 B + CGRAM 512 B + estado/scanline
+ *   SNES: VRAM 64 KiB + OAM versionada (count x 544 B, w21/linha)
+ *         + CGRAM por linha + estado/scanline
  *         (32 u32 por linha) -> shader portado 1:1 do Android
  *         (src/frontend/android_shaders/snes.glsl, gerado do
  *         src/video/shaders/snes_scanline.frag do Windows).
@@ -248,7 +249,7 @@
       width: 256, maxHeight: 240,
       buffers: [
         { name: 'vram', bytes: 65536 },
-        { name: 'oam', bytes: 544 },
+        { name: 'oam', variableMaxBytes: 240 * 544 }, // versões (w21/linha); sobe count*544
         { name: 'cgram', bytesPerLine: 512 }, // paleta por linha (HDMA)
         { name: 'states', bytesPerLine: 128 } // height * 128
       ]
@@ -351,6 +352,10 @@
   };
 
   function bufferBytes(spec, height) {
+    // variableMaxBytes: capacidade máxima (reserva no SAB); o
+    // tamanho real do quadro vem do comprimento empacotado
+    // (unpackState deriva do total). Upload = tamanho real.
+    if (spec.variableMaxBytes) return spec.variableMaxBytes;
     return spec.bytesPerLine ? spec.bytesPerLine * height : spec.bytes;
   }
   function stateBytes(kind, height) {
@@ -460,8 +465,18 @@
     var layout = STATE_LAYOUT[kind];
     if (!layout) return null;
     var buffers = [], off = 0;
+    // Buffer variável (OAM versionada do SNES): comprimento real
+    // = total empacotado - soma dos fixos (ordem preservada).
+    var fixed = 0;
+    for (var j = 0; j < layout.buffers.length; j++) {
+      if (!layout.buffers[j].variableMaxBytes)
+        fixed += bufferBytes(layout.buffers[j], height);
+    }
     for (var i = 0; i < layout.buffers.length; i++) {
-      var n = bufferBytes(layout.buffers[i], height);
+      var spec = layout.buffers[i];
+      var n = spec.variableMaxBytes
+        ? Math.max(0, Math.min(spec.variableMaxBytes, src.length - fixed))
+        : bufferBytes(spec, height);
       buffers.push(src.subarray(off, off + n));
       off += n;
     }
@@ -841,9 +856,9 @@ struct FrameInfo {
 @group(0) @binding(4) var<storage, read_write> fb: array<u32>;
 @group(0) @binding(5) var<uniform> frame: FrameInfo;
 
-var<workgroup> sh_oam: array<u32, 136>;
+var<workgroup> sh_oam: array<array<u32, 136>, 4>; // versão de cada linha (w21)
 var<workgroup> sh_cgram: array<array<u32, 128>, 4>;
-var<workgroup> sh_state: array<array<u32, 21>, 4>;
+var<workgroup> sh_state: array<array<u32, 22>, 4>; // +w21 oam_version
 var<workgroup> sh_par: array<array<u32, 10>, 4>;
 var<workgroup> sh_spr_count: array<i32, 4>;
 var<workgroup> sh_spr: array<array<array<u32, 2>, 32>, 4>;
@@ -854,7 +869,7 @@ fn vramWord(i: u32) -> u32 {
   return (vram[(i & 0x7FFFu) >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu;
 }
 fn oamByte(i: u32) -> u32 {
-  return (sh_oam[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
+  return (sh_oam[spr_line][i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
 }
 fn cgramWord(i: u32) -> u32 {
   return (sh_cgram[spr_line][(i & 0xFFu) >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu;
@@ -1390,7 +1405,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
   let y = gid.y;
   let tid = lid.y * 64u + lid.x;
   spr_line = lid.y;
-  if (tid < 136u) { sh_oam[tid] = oam[tid]; }
   { // paleta por linha: 4 fatias de 128 palavras, 256 threads x2
     let cg_line = wg.y * 4u + (tid >> 6u);
     let cg_idx = tid & 63u;
@@ -1399,10 +1413,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     sh_cgram[tid >> 6u][cg_idx + 64u] =
       select(0u, cgram[cg_line * 128u + cg_idx + 64u], cg_line < frame.height);
   }
-  if (tid < 128u && (tid & 31u) < 21u) {
+  if (tid < 128u && (tid & 31u) < 22u) {
     let line = wg.y * 4u + (tid >> 5u);
     sh_state[tid >> 5u][tid & 31u] =
       select(0u, states[line * 32u + (tid & 31u)], line < frame.height);
+  }
+  workgroupBarrier();
+  // OAM versionada: cada linha carrega a SUA versão (w21;
+  // split Top Gear, 1 versão = mesmo conteúdo). 544 loads.
+  for (var k = tid; k < 544u; k += 256u) {
+    let ln = k / 136u;
+    sh_oam[ln][k - ln * 136u] =
+      oam[sh_state[ln][21] * 136u + (k - ln * 136u)];
   }
   workgroupBarrier();
   if (lid.x == 0u) { buildLineParams(y); }
@@ -4045,7 +4067,7 @@ fn fsMain(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       });
     }
-    this.snesBuffers = [stateBuf(65536), stateBuf(544), stateBuf(240 * 512),
+    this.snesBuffers = [stateBuf(65536), stateBuf(240 * 544), stateBuf(240 * 512), // oam: teto de versões
                         stateBuf(240 * 128)];
     this.snesUniform = d.createBuffer({
       size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST

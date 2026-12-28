@@ -698,17 +698,41 @@ function ndsSaveRequest(type, fields, transfer) {
 }
 function ndsSaveHashKey(snap) { return snap.hashHi + ':' + snap.hashLo; }
 async function prepareNdsSave(gameBuffer, system, opts) {
-  if (!NS || !ndsSaveStore || system !== 'nds' || opts.disc ||
-      opts.temporary) return null;
-  const view = new Uint8Array(gameBuffer);
-  const sha256 = opts.sha256 || await NS.sha256Hex(view);
-  const key = NS.saveKey(view, sha256);
+  // NDS (.sav) e GameCube (memcard .raw 2 MiB): mesma store.
+  // GameCube local chaveia por codigo+titulo+hash do cabecalho
+  // (nunca o disco inteiro); biblioteca sob demanda, pelo
+  // caminho+tamanho do catalogo (opts.saveId).
+  if (!NS || !ndsSaveStore || opts.temporary ||
+      (system !== 'nds' && system !== 'gamecube') ||
+      (opts.disc && system !== 'gamecube')) return null;
+  const view = new Uint8Array(gameBuffer || new ArrayBuffer(0));
+  let key, exportName, maxBytes = NS.MAX_SAVE_BYTES;
+  if (system === 'gamecube') {
+    maxBytes = 16 * 1024 * 1024; // card maior migra no core
+    const code = view.length >= 6
+      ? String.fromCharCode(...view.subarray(0, 6)) : '';
+    const title = view.length > 0x20
+      ? String.fromCharCode(...view.subarray(0x20, 0x60))
+          .replace(/[\s\x00]+$/, '') : '';
+    const idBytes = opts.saveId
+      ? new TextEncoder().encode(opts.saveId)
+      : view.subarray(0, Math.min(view.length, 0x440));
+    const sha256 = await NS.sha256Hex(idBytes);
+    key = 'gamecube-' + NS.sanitizeComponent(code || 'gc') + '-' +
+      NS.sanitizeComponent(title || opts.saveId || 'jogo') + '-' +
+      sha256.slice(0, 16) + '.memcard.raw';
+    exportName = NS.sanitizeComponent(title || code || 'gamecube') +
+      '.memcard.raw';
+  } else {
+    const sha256 = opts.sha256 || await NS.sha256Hex(view);
+    key = NS.saveKey(view, sha256);
+    exportName = NS.exportName(view);
+  }
   const rec = await ndsSaveStore.get(key);
   const storedBytes = rec && rec.bytes ? rec.bytes : null;
-  const blocked = !!(storedBytes &&
-    storedBytes.length > NS.MAX_SAVE_BYTES);
+  const blocked = !!(storedBytes && storedBytes.length > maxBytes);
   const session = {
-    key, exportName: NS.exportName(view), blocked,
+    key, exportName, blocked, system,
     storedBytes, backupPromise: null, lastHash: null,
     persistChain: Promise.resolve(), retryTimer: null,
     dirtyPosted: false, saveInfo: null, debouncer: null
@@ -717,7 +741,7 @@ async function prepareNdsSave(gameBuffer, system, opts) {
     onFlush: () => { persistNdsSave('debounce'); }
   });
   if (blocked) {
-    diagLog('save NDS guardado grande demais (' + storedBytes.length +
+    diagLog('save guardado grande demais (' + storedBytes.length +
       ' bytes): não carregado e não será sobrescrito nesta sessão; ' +
       'importe um .sav válido p/ substituir (com backup)');
   }
@@ -931,7 +955,7 @@ async function importNdsSaveFile(file) {
 /* ================================================================== */
 /* Entrada: teclado + gamepad + toque -> bitmask P1 (+ eixos)         */
 /* ================================================================== */
-const inputState = { kb: 0, touch: 0, pad: 0, ax: 0, ay: 0 };
+const inputState = { kb: 0, touch: 0, pad: 0, ax: 0, ay: 0, rx: 0, ry: 0 };
 /* NDS: layout das duas telas + stylus (nds-layout.js). Se o
    arquivo faltar, fb empilhado apresenta como um quadro só e
    o stylus fica declarado indisponível (sem fingir). */
@@ -1000,6 +1024,7 @@ function swapMaskBits(mask, bit1, bit2) {
 
 function pollGamepad() {
   inputState.pad = 0;
+  inputState.rx = 0; inputState.ry = 0;
   let pads = [];
   try { pads = navigator.getGamepads ? navigator.getGamepads() : []; }
   catch (e) { pads = []; }
@@ -1019,6 +1044,10 @@ function pollGamepad() {
     const ax = pad.axes[0] || 0, ay = pad.axes[1] || 0;
     inputState.ax = Math.abs(ax) > 0.18 ? ax : 0;
     inputState.ay = Math.abs(ay) > 0.18 ? ay : 0;
+    // Stick direito: C-stick do GameCube / analogico direito PS2.
+    const rx = pad.axes[2] || 0, ry = pad.axes[3] || 0;
+    inputState.rx = Math.abs(rx) > 0.18 ? rx : 0;
+    inputState.ry = Math.abs(ry) > 0.18 ? ry : 0;
     if (inputState.ax < -0.5) inputState.pad |= (1 << BIT.left);
     if (inputState.ax > 0.5) inputState.pad |= (1 << BIT.right);
     if (inputState.ay < -0.5) inputState.pad |= (1 << BIT.up);
@@ -2351,7 +2380,7 @@ function repaintLastFrame() {
 /* ================================================================== */
 const audio = {
   ctx: null, node: null, nextBufferTime: 0, ringReadPos: 0, underruns: 0,
-  coreRateSent: 0, queueMs: 0, coreRate: 0, ctxRate: 0, dropped: 0,
+  coreRateSent: 0, queueMs: 0, coreRate: 0, ctxRate: 0, dropped: 0, ratioPpm: 0,
   /* iOS só libera áudio dentro do gesto: criar/retomar o contexto no
      toque/clique que escolhe o jogo, não depois do download. */
   unlock() {
@@ -2414,6 +2443,7 @@ const audio = {
           this.queueMs = ev.data.queueMs || 0;
           this.coreRate = ev.data.coreRate || 0;
           this.ctxRate = ev.data.sampleRate || 0;
+          this.ratioPpm = ev.data.ratioPpm || 0;
         }
       };
       this.coreRateSent = 0; // worklet novo: taxa vai no 1º pushChunk
@@ -2467,9 +2497,17 @@ const audio = {
     src.connect(this.ctx.destination);
     const now = this.ctx.currentTime;
     if (this.nextBufferTime < now + 0.03) this.nextBufferTime = now + 0.03;
+    if (this.nextBufferTime > now + 0.15) {
+      // Produtor rápido demais p/ o relógio do contexto: descarta o
+      // chunk (contado) em vez de agendar por cima do anterior
+      // (overlap = coro) ou empilhar latência. O navegador faz o
+      // resample do AudioBuffer na taxa do core; sem servo aqui,
+      // este descarte é o teto de latência do fallback.
+      this.dropped += frames;
+      return;
+    }
     src.start(this.nextBufferTime);
     this.nextBufferTime += buffer.duration;
-    if (this.nextBufferTime > now + 0.25) this.nextBufferTime = now + 0.25; // não acumular atraso
   },
   /* fallback de buffers em modo worker: drena o ring do SAB */
   drainRing(sab) {
@@ -2524,15 +2562,16 @@ const singleHost = {
       if (on && !res.applied) handleRasterRefused(res.reason);
     }
   },
-  runFrame(buttons, ax, ay) {
+  runFrame(buttons, ax, ay, rx, ry) {
     if (!this.core) return null;
     if (this.core.setTouch) {
       this.core.setTouch(stylus.down, stylus.x, stylus.y);
     }
-    this.core.setInput(0, buttons, ax, ay);
+    this.core.setInput(0, buttons, ax, ay, rx || 0, ry || 0);
     const result = this.core.runFrame();
-    if (state.system === 'nds' && this.core.saveDirty &&
-        this.core.saveDirty()) noteNdsSaveDirty();
+    if ((state.system === 'nds' || state.system === 'gamecube') &&
+        this.core.saveDirty && this.core.saveDirty())
+      noteNdsSaveDirty();
     return result;
   }
 };
@@ -3039,8 +3078,11 @@ function makeWasmCoreHere(instance, system, host) {
       free(gp, gameBytes.length);
       if (st !== 0) throw new Error('emu_open retornou ' + st);
     },
-    setInput(player, buttons, ax, ay) {
-      if (typeof ex.emu_set_input === 'function') ex.emu_set_input(player, buttons, ax, ay);
+    setInput(player, buttons, ax, ay, rx, ry) {
+      if (typeof ex.emu_set_input_ex === 'function')
+        ex.emu_set_input_ex(player, buttons, ax, ay, rx || 0, ry || 0);
+      else if (typeof ex.emu_set_input === 'function')
+        ex.emu_set_input(player, buttons, ax, ay);
     },
     saveInfo() {
       if (typeof ex.emu_save_len !== 'function') return null;
@@ -3467,27 +3509,34 @@ const workerHost = {
   /* Disco sob demanda: só o descritor (nome + tracks) vai ao
      worker; os bytes vêm depois, intervalo a intervalo, pelo
      pedido disc-range (handleDiscRangeRead). */
-  openDisc(system, descriptorBytes, biosBytes, wasmUrls) {
+  openDisc(system, descriptorBytes, biosBytes, wasmUrls, saveBytes) {
     const biosBuffer = biosBytes ? biosBytes.slice().buffer : null;
+    const saveBuffer = saveBytes && saveBytes.length
+      ? saveBytes.slice().buffer : null;
     const descBuffer = descriptorBytes.buffer.slice(
       descriptorBytes.byteOffset,
       descriptorBytes.byteOffset + descriptorBytes.byteLength);
-    const transfer = biosBuffer ? [descBuffer, biosBuffer] : [descBuffer];
+    const transfer = [descBuffer];
+    if (biosBuffer) transfer.push(biosBuffer);
+    if (saveBuffer) transfer.push(saveBuffer);
     state.lastFrameSeq = -1;
     state.lastFrame = null;
     this.tornRepeats = 0;
     this.worker.postMessage(
       { type: 'open', system, discDescriptor: descBuffer,
-        bios: biosBuffer, wasmUrls,
+        bios: biosBuffer, save: saveBuffer, wasmUrls,
         gpuRasterWanted: state.axes.raster === 'gpu',
         gpuRasterApply: !netplayActive() }, transfer);
   },
   setPaused(paused) { this.worker.postMessage({ type: 'pause', paused }); },
   resetPacing() { if (this.worker) this.worker.postMessage({ type: 'reset-pacing' }); },
-  writeInput(buttons, ax, ay) {
+  writeInput(buttons, ax, ay, rx, ry) {
     Atomics.store(this.input, 0, buttons);
     Atomics.store(this.input, 1, Math.round(ax * 1000));
     Atomics.store(this.input, 2, Math.round(ay * 1000));
+    // [9..10] stick direito P1 (C-stick GameCube/PS2)
+    Atomics.store(this.input, 9, Math.round((rx || 0) * 1000));
+    Atomics.store(this.input, 10, Math.round((ry || 0) * 1000));
     // [6..8] stylus do NDS (contrato em worker.js)
     Atomics.store(this.input, 6, stylus.down ? 1 : 0);
     Atomics.store(this.input, 7, stylus.x | 0);
@@ -3840,10 +3889,10 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
        confirma vira erro nomeado + diagnóstico, nunca 0,00 ms. */
     const opened = workerHost.waitOpened(opts.disc ? 180000 : 60000);
     if (opts.disc) {
-      workerHost._pendingNdsSave = null;
-      activateNdsSaveSession(null, null);
+      workerHost._pendingNdsSave = preparedSave;
       workerHost.openDisc(system, opts.disc.descriptor, biosBytes,
-        wasmUrlsFor(system));
+        wasmUrlsFor(system),
+        preparedSave ? preparedSave.saveBytes : null);
     } else {
       workerHost._pendingNdsSave = preparedSave;
       workerHost.open(system, gameBuffer, biosBytes, wasmUrlsFor(system),
@@ -4311,7 +4360,8 @@ async function openCatalogDiscRange(game, bios) {
     state.currentRom = game.rom;
     discProgressStatus();
     await openGameBytes(fileName, new ArrayBuffer(0), game.system,
-      bios, { awaitOpened: true, disc: { descriptor } });
+      bios, { awaitOpened: true, disc: { descriptor },
+        saveId: game.rom + '|' + (game.size || 0) });
     state.discRange.opening = false;
     const stats = discStats();
     setStatus('rodando sob demanda: ' + game.name + ' · ' +
@@ -4579,7 +4629,7 @@ function mainLoop(now) {
   if (state.threadMode === 'worker') {
     // Emulação no worker, com o pacer dele (timer por deadline);
     // aqui só coleta entrada, drena áudio e apresenta o mais novo.
-    workerHost.writeInput(buttons, inputState.ax, inputState.ay);
+    workerHost.writeInput(buttons, inputState.ax, inputState.ay, inputState.rx, inputState.ry);
     if (!state.paused) frame = workerHost.pollFrame();
     audio.drainRing(workerHost.sab);
     if (frame) {
@@ -4601,7 +4651,7 @@ function mainLoop(now) {
     for (let i = 0; i < adv.frames; i++) {
       const npRan = netplayUi.tickSingle(buttons, inputState.ax, inputState.ay);
       if (npRan === null) {
-        const r = singleHost.runFrame(buttons, inputState.ax, inputState.ay);
+        const r = singleHost.runFrame(buttons, inputState.ax, inputState.ay, inputState.rx, inputState.ry);
         if (r) {
           frame = { fb: singleHost.fb, w: r.w, h: r.h,
             gpuState: r.gpuState || null, rasterKind: r.rasterKind || 0,
