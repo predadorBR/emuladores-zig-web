@@ -1112,6 +1112,29 @@ function attachNetplayRelay(server, opts) {
             broadcastLobby();
             return;
           }
+          case 'stabilize': {
+            // Estabilização automática do host (pausa pós-sync +
+            // observação de hash): só log copiável c/ tentativa e
+            // motivo; não muda estado da sala nem inputs (P2P).
+            if (!room) { fail('not-in-room', 'stabilize fora de sala'); return; }
+            const phases = ['pausando-host', 'retomando-observando-hash',
+              'estavel', 'tentando-de-novo', 'desistiu',
+              'cancelada-manual'];
+            if (!phases.includes(msg.phase)) {
+              fail('bad-stabilize', 'fase de estabilização inválida');
+              return;
+            }
+            counters.stabilizeUpdates = (counters.stabilizeUpdates || 0) + 1;
+            log('netplay: ESTABILIZAÇÃO sala=' + room.id +
+              ' jogador=' + (conn.player + 1) + ' slot=' + conn.player +
+              ' nome=' + JSON.stringify(conn.name || '') +
+              ' cliente=' + (conn.client || '-') +
+              ' transporte=' + room.transport +
+              ' fase=' + msg.phase +
+              ' tentativa=' + Math.max(1, Math.min(9, msg.attempt | 0)) +
+              ' motivo=' + cleanText(msg.reason, 160));
+            return;
+          }
           case 'transfer-request': {
             if (!room) { fail('not-in-room', 'transfer-request fora de sala'); return; }
             if (conn.player === 0) { fail('not-guest', 'quem pede a cópia temporária é o guest'); return; }

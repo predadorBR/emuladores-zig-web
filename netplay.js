@@ -150,6 +150,18 @@
      subir segura via buffer, descer libera quadros extras, input
      já enviado nunca é reetiquetado — sem dessincronizar). */
   var AUTO_DELAY_WINDOW_MS = 60000;
+  /* ESTABILIZAÇÃO AUTOMÁTICA (descoberta do Abner, 2026-12-29):
+   * pausar o host por um tempo e despausar estabilizava a conexão
+   * em 1-3 tentativas, sem desync/save-load infinito. Automatizado
+   * aqui, SÓ na sessão (netplay.js): ao fim da barreira de sync
+   * (entrada/resync) o host pausa todos no mesmo quadro, espera,
+   * retoma e OBSERVA hash/stalls/avanço; se oscilar, repete até
+   * 3 tentativas e desiste declarando (nunca loop infinito).
+   * Pacing/worker/app intocados. */
+  var STABILIZE_DEFAULTS = {
+    maxAttempts: 3, pauseMs: 1500, observeMs: 2500,
+    observeFrames: 120, stallBudget: 90
+  };
   function AdaptiveDelayController(opts) {
     opts = opts || {};
     this.min = opts.min || 1;
@@ -1408,6 +1420,11 @@
     // demais precisam do mesmo arquivo local (recusa declarada).
     this._transferGuest = null;
     this._gameReadyPeers = new Set(); // host: guests com jogo ok
+    this._stabCfg = Object.assign({}, STABILIZE_DEFAULTS,
+      opts.stabilize || {});
+    this._stab = null;      // estabilização automática em curso
+    this._stabTimer = null;
+    this._syncPhasePrev = null;
   }
 
   /* Quantos peers faltam p/ a sala encher (sessão só começa cheia). */
@@ -1465,6 +1482,134 @@
       this._disconnectContext();
     try { console.log(line); } catch (e) { /* ok */ }
     return line;
+  };
+  /* Log de estabilização: console copiável + servidor (tentativa/
+   * motivo) + status. Servidor antigo recusa 'stabilize' sem
+   * derrubar a sessão (erro ignorado no case 'error'). */
+  NetplaySession.prototype._logStabilize = function (phase, attempt, reason) {
+    var line = '[netplay] ESTABILIZAÇÃO ' + phase +
+      ' tentativa=' + attempt + '/' + this._stabCfg.maxAttempts +
+      ' motivo=' + reason + ' | ' + this._disconnectContext();
+    try { console.log(line); } catch (e) { /* ok */ }
+    this._notifyServer({ t: 'stabilize', phase: phase,
+      attempt: attempt, reason: String(reason).slice(0, 160) });
+    return line;
+  };
+  NetplaySession.prototype._stabFocus = function () {
+    try {
+      if (typeof document !== 'undefined' && document.hidden)
+        return 'aba sem foco/oculta';
+    } catch (e) { /* ok */ }
+    return 'aba com foco';
+  };
+  /* Host: pausa automática pós-sync (mesmo mecanismo do botão
+   * Pausar host: todos param no mesmo quadro combinado). */
+  NetplaySession.prototype._beginStabilize = function (reason, attempt) {
+    if (this.player !== 0 || this.state !== 'playing') return false;
+    if (this._stab && !attempt) return false; // já estabilizando
+    attempt = attempt || 1;
+    var stats = this._coreStats || {};
+    this._stab = { attempt: attempt, phase: 'paused',
+      reason: reason, startedAt: this.now(),
+      baseFrames: stats.frames || 0, baseStalls: stats.stalls || 0,
+      baseDesync: stats.desyncFrame == null ? -1 : stats.desyncFrame };
+    this._logStabilize('pausando-host', attempt,
+      reason + ' (' + this._stabFocus() + ')');
+    this._status('playing', 'estabilizando conexão: host pausado ' +
+      'automaticamente (tentativa ' + attempt + '/' +
+      this._stabCfg.maxAttempts + ') — retoma sozinho');
+    this._hostSessionCtl('host-pause', 0,
+      { auto: true, attempt: attempt, reason: reason });
+    this._stabArm(this._stabCfg.pauseMs);
+    return true;
+  };
+  NetplaySession.prototype._stabArm = function (ms) {
+    var self = this;
+    if (this._stabTimer) clearTimeout(this._stabTimer);
+    this._stabTimer = setTimeout(function () {
+      self._stabTimer = null;
+      self._stabTick();
+    }, Math.max(10, ms));
+    if (this._stabTimer && this._stabTimer.unref) this._stabTimer.unref();
+  };
+  NetplaySession.prototype._stabTick = function () {
+    var st = this._stab;
+    if (!st || this.state !== 'playing' || this.player !== 0) return;
+    var now = this.now();
+    var stats = this._coreStats || {};
+    if (st.phase === 'paused') {
+      if (now - st.startedAt < this._stabCfg.pauseMs) {
+        this._stabArm(this._stabCfg.pauseMs - (now - st.startedAt));
+        return;
+      }
+      st.phase = 'observing';
+      st.resumeAt = now;
+      st.baseFrames = stats.frames || 0;
+      st.baseStalls = stats.stalls || 0;
+      st.baseDesync = stats.desyncFrame == null ? -1 : stats.desyncFrame;
+      this._logStabilize('retomando-observando-hash', st.attempt, st.reason);
+      this._status('playing', 'estabilizando conexão: host retomou, ' +
+        'observando hash/stalls (tentativa ' + st.attempt + '/' +
+        this._stabCfg.maxAttempts + ')');
+      this._hostSessionCtl('host-resume', 0,
+        { auto: true, attempt: st.attempt, reason: st.reason });
+      this._stabArm(250);
+      return;
+    }
+    // observando: hash estável = sem desync novo, sem voltar p/
+    // barreira de sync, stalls dentro do orçamento e quadros
+    // avançando (aba sem foco estrangulada não avança).
+    var elapsed = now - st.resumeAt;
+    var frames = (stats.frames || 0) - st.baseFrames;
+    var stalls = (stats.stalls || 0) - st.baseStalls;
+    var desync = stats.desyncFrame == null ? -1 : stats.desyncFrame;
+    var syncPhase = stats.sync ? stats.sync.phase : 0;
+    var fail = null;
+    if (desync >= 0 && desync !== st.baseDesync)
+      fail = 'desync novo no quadro ' + desync;
+    else if (syncPhase)
+      fail = 'voltou p/ barreira de sync (fase ' + syncPhase + ')';
+    else if (stalls > this._stabCfg.stallBudget)
+      fail = 'stalls demais na observação (' + stalls + ')';
+    else if (elapsed >= this._stabCfg.observeMs * 2 &&
+        frames < this._stabCfg.observeFrames)
+      fail = 'quadros não avançaram (' + frames + ' em ' +
+        Math.round(elapsed) + ' ms, ' + this._stabFocus() + ')';
+    if (!fail && elapsed >= this._stabCfg.observeMs &&
+        frames >= this._stabCfg.observeFrames) {
+      this._stab = null;
+      this._logStabilize('estavel', st.attempt,
+        st.reason + '; hash sem desync novo, +' + frames +
+        ' quadros, stalls +' + stalls);
+      this._status('playing', 'conexão estabilizada na tentativa ' +
+        st.attempt + '/' + this._stabCfg.maxAttempts +
+        ' — hash estável, sem desync');
+      this._emitStats(true);
+      return;
+    }
+    if (fail) {
+      if (st.attempt < this._stabCfg.maxAttempts) {
+        this._logStabilize('tentando-de-novo', st.attempt, fail);
+        this._stab = null;
+        this._beginStabilize(fail, st.attempt + 1);
+      } else {
+        this._stab = null;
+        this._logStabilize('desistiu', st.attempt,
+          fail + '; limite de tentativas (sem loop infinito) — ' +
+          'se o hash divergiu de verdade, precisa resync de estado');
+        this._status('playing', 'estabilização desistiu após ' +
+          st.attempt + ' tentativas (' + fail + ') — sessão segue, ' +
+          'copie o console [netplay] ESTABILIZAÇÃO p/ diagnóstico');
+        this._emitStats(true);
+      }
+      return;
+    }
+    this._stabArm(250);
+  };
+  NetplaySession.prototype._stabCancel = function () {
+    if (this._stabTimer) clearTimeout(this._stabTimer);
+    this._stabTimer = null;
+    this._stab = null;
   };
   NetplaySession.prototype.currentDelay = function () {
     return this.delayMode === 'manual' ? clampDelay(this.manualDelay)
@@ -1673,32 +1818,60 @@
     } catch (e) { /* core antigo sem o controle: status avisa */ }
   };
 
-  NetplaySession.prototype._applySessionCtl = function (kind, player, frame) {
+  NetplaySession.prototype._applySessionCtl = function (kind, player, frame, extra) {
     this._coreSessionCtl(kind, player, frame);
     if (kind === 'drop-player') {
       this._status('playing', 'jogador ' + (player + 1) +
         ' caiu — sessão segue sem ele (slot neutro, pode voltar ' +
         'pela sincronização)');
     } else if (kind === 'host-pause') {
-      this._status('playing', 'host pausou a sessão no quadro ' +
-        frame + ' — aguardando o host retomar');
+      if (extra && extra.auto) {
+        if (this.player > 0) this._logStabilize('pausando-host',
+          extra.attempt || 1,
+          (extra.reason || 'pós-sync') + ' (host automático)');
+        this._status('playing', 'estabilizando conexão: host pausou ' +
+          'automaticamente no quadro ' + frame + ' (tentativa ' +
+          (extra.attempt || 1) + ') — retoma sozinho');
+      } else {
+        this._status('playing', 'host pausou a sessão no quadro ' +
+          frame + ' — aguardando o host retomar');
+      }
     } else if (kind === 'host-resume') {
-      this._status('playing', 'host retomou a sessão — todos do mesmo quadro');
+      if (extra && extra.auto) {
+        if (this.player > 0) this._logStabilize(
+          'retomando-observando-hash', extra.attempt || 1,
+          extra.reason || 'pós-sync');
+        this._status('playing', 'estabilizando conexão: host retomou, ' +
+          'observando hash (tentativa ' + (extra.attempt || 1) + ')');
+      } else {
+        this._status('playing', 'host retomou a sessão — todos do mesmo quadro');
+      }
     }
     this._emitStats(true);
   };
 
   /* Host: anuncia drop/pausa/resume p/ um quadro futuro
      combinado (margem p/ o ctl chegar) e aplica aqui. */
-  NetplaySession.prototype._hostSessionCtl = function (kind, player) {
+  NetplaySession.prototype._hostSessionCtl = function (kind, player, extra) {
     var frames = (this._coreStats && this._coreStats.frames) || 0;
     var frame = frames + this.currentDelay() + 30;
-    this._broadcastCtl({ t: 'ctl', kind: kind, player: player, frame: frame });
-    this._applySessionCtl(kind, player, frame);
+    var msg = { t: 'ctl', kind: kind, player: player, frame: frame };
+    if (extra) {
+      msg.auto = !!extra.auto;
+      msg.attempt = extra.attempt || 1;
+      msg.reason = String(extra.reason || '').slice(0, 160);
+    }
+    this._broadcastCtl(msg);
+    this._applySessionCtl(kind, player, frame, extra);
   };
 
   NetplaySession.prototype.hostPauseResume = function (pause) {
     if (this.player !== 0 || this.state !== 'playing') return false;
+    if (this._stab) {
+      this._logStabilize('cancelada-manual', this._stab.attempt,
+        'host usou o botão Pausar/Retomar');
+      this._stabCancel();
+    }
     this._hostSessionCtl(pause ? 'host-pause' : 'host-resume', 0);
     return true;
   };
@@ -2053,7 +2226,7 @@
         // status/transfer-complete, ou duplicada) não derruba
         // uma sessão que já está sincronizando/jogando.
         if (['not-ready', 'no-transfer', 'bad-status',
-             'bad-transfer-state'].includes(msg.code) &&
+             'bad-transfer-state', 'unknown-message', 'bad-stabilize'].includes(msg.code) &&
             ['handshake', 'playing', 'transferring'].includes(this.state)) {
           this._emitStats(true);
           break;
@@ -2930,7 +3103,9 @@
       // Controle de sessão é do host: guest aplica o mesmo
       // quadro; anúncio de outro guest é ignorado.
       if (from === 0 && this.player > 0 && this.state === 'playing') {
-        this._applySessionCtl(msg.kind, msg.player | 0, msg.frame | 0);
+        this._applySessionCtl(msg.kind, msg.player | 0, msg.frame | 0,
+          { auto: !!msg.auto, attempt: msg.attempt | 0,
+            reason: msg.reason || '' });
       }
     } else if (msg.kind === 'bye') {
       if (this.state === 'playing' && from > 0 && this.playerCount > 2) {
@@ -3183,6 +3358,11 @@
   /* Stats do core remoto (worker) alimentam stalls/delay/overlay. */
   NetplaySession.prototype.noteCoreStats = function (stats) {
     this._coreStats = stats;
+    if (stats && stats.sync)
+      this._noteSyncPhase(stats.sync.phase, stats.sync.progress,
+        stats.sync.target);
+    if (this._stab && this._stab.phase === 'observing')
+      this._stabTick();
     this._observeDelay();
     this._emitStats(false);
   };
@@ -3233,6 +3413,8 @@
   };
   NetplaySession.prototype._noteSyncPhase = function (phase, progress, target) {
     if (phase == null || phase === this._syncPhaseShown) return;
+    var prevPhase = this._syncPhasePrev;
+    this._syncPhasePrev = phase;
     this._syncPhaseShown = phase;
     var labels = ['jogando', 'host pausado aguardando sincronização',
       'avançando até o quadro do host', 'pausado no quadro do host',
@@ -3248,6 +3430,12 @@
         (this.transport === 'webrtc' ? 'WebRTC P2P' : 'relay (fallback declarado)') +
         ': você é o jogador ' + (this.player + 1) + ' de ' +
         this.playerCount + ' — mesma tela do host, controles chegando');
+      // Fim da barreira (entrada/resync): pausa automática do
+      // host p/ estabilizar antes de liberar de vez (só host
+      // comanda; guest recebe o host-pause automático).
+      if (prevPhase && prevPhase !== 7 && this.player === 0)
+        this._beginStabilize('entrada/resync sincronizado (fase ' +
+          prevPhase + ' -> jogando)');
     } else if (phase !== 7) {
       this._status('handshake', 'sincronização: ' + (labels[phase] || phase) +
         ' (quadro-alvo ' + target + ', ' + progress + '%)');
@@ -3362,7 +3550,9 @@
         transferable: this._remoteGameMeta.transferable
       } : null,
       transfer: this._transfer,
-      sync: coreStats.sync || null
+      sync: coreStats.sync || null,
+      stabilize: this._stab ? { attempt: this._stab.attempt,
+        phase: this._stab.phase, reason: this._stab.reason } : null
     };
     stats.overlay = overlayModel(stats);
     this.onStats(stats);
@@ -3404,6 +3594,7 @@
     if (this.ws || this.player >= 0 || this.isActive()) {
       this._logDisconnect(motivoProprio);
     }
+    this._stabCancel();
     this._stopTimers();
     if (this.state === 'playing') {
       this._broadcastCtl({ t: 'ctl', kind: 'bye' });
@@ -3468,6 +3659,7 @@
     makeClientId: makeClientId,
     AdaptiveDelayController: AdaptiveDelayController,
     AUTO_DELAY_WINDOW_MS: AUTO_DELAY_WINDOW_MS,
+    STABILIZE_DEFAULTS: STABILIZE_DEFAULTS,
     qualityOf: qualityOf,
     overlayModel: overlayModel,
     topGearLine: topGearLine,
