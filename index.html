@@ -236,7 +236,7 @@
     do servidor <strong>declarado na tela</strong>. Ao conectar, o jogo
     <strong>reinicia sincronizado</strong>; atraso vira pausa curta (stall),
     nunca dessincronia. Servidor: <code>node web/netplay-server.js --port 3000</code>;
-    página em https (Pages) exige <code>wss://</code> atrás de proxy TLS.
+    no GitHub Pages (estático, sem websocket na própria origem) o padrão é o servidor local <code>ws://127.0.0.1:3000/netplay</code>; p/ jogador de fora, configure um <code>wss://</code> público atrás de proxy TLS/túnel no campo Servidor (ou abra a página com <code>?netplay=wss%3A%2F%2Fhost%2Fnetplay</code>).
     Salas criadas aparecem na <strong>aba Netplay</strong> da biblioteca,
     igual a Recentes/consoles.
   </p>

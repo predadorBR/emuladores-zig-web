@@ -255,6 +255,94 @@
      {transport escolhido, effectiveTransport valendo} e o badge
      da lista de salas. Sala UDP puro: web não entra (motivo). */
   var WEB_TRANSPORTS = ['webrtc'];
+  var LOCAL_NETPLAY_URL = 'ws://127.0.0.1:3000/netplay';
+
+  /* URL do servidor de salas. GitHub Pages é estático: NÃO tem
+     websocket em wss://<usuario>.github.io/netplay. O padrão
+     antigo (mesma origem em qualquer https) fazia exatamente
+     isso e a conexão falhava antes de listar sala. No Pages o
+     padrão útil é o servidor local do próprio PC
+     (ws://127.0.0.1:3000/netplay; loopback é exceção de
+     conteúdo misto nos navegadores). Para outro jogador fora
+     da máquina/rede, o campo continua configurável p/ um
+     wss:// público atrás de proxy TLS/túnel — e pode vir na
+     URL da página: ?netplay=wss%3A%2F%2Fhost%2Fnetplay.
+     HTTPS fora do Pages mantém mesma origem (proxy reverso). */
+  function isGithubPagesHost(hostname) {
+    return /(^|\.)github\.io$/i.test(String(hostname || ''));
+  }
+  function parseNetplayUrl(value) {
+    var raw = String(value == null ? '' : value).trim();
+    if (!raw) return null;
+    try {
+      var u = new URL(raw);
+      if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return null;
+      if (!u.hostname) return null;
+      return u;
+    } catch (e) { return null; }
+  }
+  function isStaleGithubPagesNetplayUrl(value) {
+    var u = parseNetplayUrl(value);
+    return !!(u && isGithubPagesHost(u.hostname) &&
+      (u.pathname === '/netplay' || u.pathname === '/netplay/'));
+  }
+  function normalizeNetplayUrl(value, pageLocation) {
+    var raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    var parsed = parseNetplayUrl(raw);
+    if (parsed) {
+      return isStaleGithubPagesNetplayUrl(raw)
+        ? LOCAL_NETPLAY_URL : raw;
+    }
+    /* Aceita host[:porta][/caminho] colado sem esquema. Loopback
+       e página http usam ws; host público em página https usa
+       wss (o navegador bloquearia ws público como misto). */
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || /\s/.test(raw)) return raw;
+    var hostPart = raw.split('/')[0].toLowerCase();
+    var loopback = hostPart === 'localhost' ||
+      hostPart.indexOf('localhost:') === 0 ||
+      hostPart === '127.0.0.1' || hostPart.indexOf('127.0.0.1:') === 0 ||
+      hostPart === '[::1]' || hostPart.indexOf('[::1]:') === 0;
+    var https = pageLocation && pageLocation.protocol === 'https:';
+    var scheme = https && !loopback ? 'wss://' : 'ws://';
+    var withScheme = scheme + raw;
+    if (!/\/netplay\/?($|[?#])/.test(withScheme)) {
+      withScheme = withScheme.replace(/\/?$/, '') + '/netplay';
+    }
+    return parseNetplayUrl(withScheme) ? withScheme : raw;
+  }
+  function defaultNetplayUrl(pageLocation, savedUrl, search) {
+    var loc = pageLocation || {};
+    var fromQuery = '';
+    try {
+      var params = new URLSearchParams(
+        typeof search === 'string' ? search : (loc.search || ''));
+      fromQuery = params.get('netplay') || params.get('netplay-url') ||
+        params.get('servidor-netplay') || '';
+    } catch (e) { fromQuery = ''; }
+    if (fromQuery) {
+      var queryUrl = normalizeNetplayUrl(fromQuery, loc);
+      if (parseNetplayUrl(queryUrl)) return queryUrl;
+    }
+    if (savedUrl && !isStaleGithubPagesNetplayUrl(savedUrl)) {
+      var saved = normalizeNetplayUrl(savedUrl, loc);
+      if (parseNetplayUrl(saved)) return saved;
+    }
+    if (isGithubPagesHost(loc.hostname)) return LOCAL_NETPLAY_URL;
+    if (loc.protocol === 'https:' && loc.host) {
+      return 'wss://' + loc.host + '/netplay';
+    }
+    return LOCAL_NETPLAY_URL;
+  }
+  function netplayConnectionErrorText(url) {
+    if (isStaleGithubPagesNetplayUrl(url)) {
+      return 'GitHub Pages não tem servidor de salas: use ' +
+        LOCAL_NETPLAY_URL + ' (servidor local) ou um wss:// público configurado';
+    }
+    return 'erro de conexão com o servidor de salas ' + String(url || '') +
+      ' (ele está rodando? no Pages use o servidor local ' +
+      LOCAL_NETPLAY_URL + ' ou um wss:// público atrás de proxy TLS)';
+  }
   function normalizeRoomTransport(room) {
     room = room || {};
     var chosen = room.transport === 'p2p' ? 'webrtc' : (room.transport || null);
@@ -1172,7 +1260,10 @@
   RoomBrowser.prototype.connect = function (url) {
     var self = this;
     this.close();
-    if (!/^wss?:\/\//i.test(String(url || ''))) {
+    url = normalizeNetplayUrl(url,
+      typeof location !== 'undefined' ? location : null);
+    this.url = url;
+    if (!parseNetplayUrl(url)) {
       this.onStatus('error', 'endereço do servidor deve começar com ws:// ou wss://');
       return false;
     }
@@ -1201,7 +1292,7 @@
       }
     };
     ws.onerror = function () {
-      self.onStatus('error', 'erro de conexão com o servidor de salas (ele está rodando? página https exige wss://)');
+      self.onStatus('error', netplayConnectionErrorText(url));
     };
     ws.onclose = function () {
       if (self.ws === ws) self.onStatus('closed', 'lista de salas desconectada');
@@ -1447,8 +1538,10 @@
         'jogadores e crie de novo');
       return false;
     }
-    var url = String(cfg.url || '').trim();
-    if (!/^wss?:\/\//i.test(url)) {
+    var url = normalizeNetplayUrl(cfg.url,
+      typeof location !== 'undefined' ? location : null);
+    this.url = url;
+    if (!parseNetplayUrl(url)) {
       this._status('error', 'endereço do servidor deve começar com ws:// ou wss://');
       return false;
     }
@@ -1660,7 +1753,7 @@
     ws.onmessage = function (ev) { self._onSignaling(ev.data); };
     ws.onerror = function () {
       if (self.state !== 'error' && self.state !== 'playing') {
-        self._status('error', 'erro de conexão com o servidor de salas (ele está rodando? ws:// exige página http/local; no Pages use wss://)');
+        self._status('error', netplayConnectionErrorText(url));
       }
     };
     ws.onclose = function () {
@@ -3335,6 +3428,11 @@
     overlayModel: overlayModel,
     topGearLine: topGearLine,
     WEB_TRANSPORTS: WEB_TRANSPORTS,
+    LOCAL_NETPLAY_URL: LOCAL_NETPLAY_URL,
+    normalizeNetplayUrl: normalizeNetplayUrl,
+    defaultNetplayUrl: defaultNetplayUrl,
+    isStaleGithubPagesNetplayUrl: isStaleGithubPagesNetplayUrl,
+    netplayConnectionErrorText: netplayConnectionErrorText,
     normalizeRoomTransport: normalizeRoomTransport,
     transportLabel: transportLabel,
     roomTransportBadge: roomTransportBadge,

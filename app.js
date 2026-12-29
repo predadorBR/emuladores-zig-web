@@ -2690,10 +2690,55 @@ const netplayUi = {
       : 'Jogadores ao criar a sala (teto segue o jogo aberto: ' +
         'SNES/NES 8, Mega Drive/PS1 2, Konami/Capcom/N64 4, Neo Geo/Galaga/UMK3 2)';
   },
+  /* Um servidor só, dois campos (painel e aba de salas): editar
+     qualquer um sincroniza o outro e persiste NA HORA (input),
+     sem esperar criar/entrar. Antes, editar a aba de salas e
+     criar pelo painel (ou vice-versa) usava o campo velho —
+     ex.: ws://localhost:3000/netplay editado, conexão ainda no
+     wss://*.github.io/netplay salvo. */
+  syncServerUrl(source, normalize) {
+    const raw = String((source && source.value) || '').trim();
+    const url = normalize && window.Netplay &&
+        window.Netplay.normalizeNetplayUrl
+      ? window.Netplay.normalizeNetplayUrl(raw, location) : raw;
+    if (source !== els.netplayUrl) els.netplayUrl.value = url;
+    if (source !== els.roomsUrl) els.roomsUrl.value = url;
+    if (normalize) {
+      els.netplayUrl.value = url;
+      els.roomsUrl.value = url;
+    }
+    try { localStorage.setItem('netplay-url', url); }
+    catch (e) { /* privado */ }
+    return url;
+  },
+  resolveServerUrl(preferred) {
+    const values = [preferred, els.netplayUrl, els.roomsUrl]
+      .filter(Boolean).map((el) => el.value.trim()).filter(Boolean);
+    let saved = '';
+    try { saved = localStorage.getItem('netplay-url') || ''; }
+    catch (e) { /* privado */ }
+    const stale = (v) => window.Netplay &&
+      window.Netplay.isStaleGithubPagesNetplayUrl &&
+      window.Netplay.isStaleGithubPagesNetplayUrl(v);
+    /* Campos divergentes (edição antiga sem sincronizar): valor
+       persistido que bate com um campo vence; URL velha do Pages
+       nunca vence uma editada válida. */
+    const chosen = values.find((v) => v === saved && !stale(v)) ||
+      values.find((v) => !stale(v)) || values[0] || saved ||
+      'ws://127.0.0.1:3000/netplay';
+    const url = window.Netplay && window.Netplay.normalizeNetplayUrl
+      ? window.Netplay.normalizeNetplayUrl(chosen, location) : chosen;
+    els.netplayUrl.value = url;
+    els.roomsUrl.value = url;
+    try { localStorage.setItem('netplay-url', url); }
+    catch (e) { /* privado */ }
+    return url;
+  },
   cfg(extra) {
     const meta = this.hasLocalNetplayGame() ? state.gameMeta : null;
+    const url = this.resolveServerUrl(els.netplayUrl);
     return Object.assign({
-      url: els.netplayUrl.value.trim(),
+      url,
       name: els.netplayName ? els.netplayName.value.trim() : '',
       game: state.gameName || '',
       system: state.system || '',
@@ -2984,6 +3029,7 @@ const netplayUi = {
   },
   /* Botão Netplay dentro do jogo: cria a sala do jogo atual. */
   createRoom() {
+    this.resolveServerUrl(els.netplayUrl);
     if (this.refuseIfInRoom()) return;
     if (!state.gameName || this.systemCap(state.system) == null) {
       this.onStatus('error', 'abra um jogo de netplay primeiro ' +
@@ -3066,9 +3112,7 @@ const netplayUi = {
   /* Aba Netplay: lista de salas ao vivo (igual Recentes/consoles). */
   openRooms() {
     if (!window.Netplay) return;
-    const url = (els.roomsUrl.value.trim() || els.netplayUrl.value.trim());
-    els.roomsUrl.value = url;
-    els.netplayUrl.value = url;
+    const url = this.resolveServerUrl(els.roomsUrl);
     if (this.browser) this.browser.close();
     this.browser = new window.Netplay.RoomBrowser({
       onRooms: (rooms) => { this.rooms = rooms; this.renderRooms(); },
@@ -5175,10 +5219,17 @@ function wireUi() {
   els.btnNetplayCreate.addEventListener('click', () => netplayUi.createRoom());
   els.btnNetplayConnect.addEventListener('click', () => netplayUi.connectByCode());
   $('btn-rooms-refresh').addEventListener('click', () => netplayUi.refreshRooms());
-  els.roomsUrl.addEventListener('change', () => {
-    els.netplayUrl.value = els.roomsUrl.value.trim();
-    netplayUi.openRooms();
-  });
+  for (const serverField of [els.netplayUrl, els.roomsUrl]) {
+    serverField.addEventListener('input', () => {
+      netplayUi.syncServerUrl(serverField, false);
+    });
+    serverField.addEventListener('change', () => {
+      netplayUi.syncServerUrl(serverField, true);
+      if (serverField === els.roomsUrl || netplayUi.browser) {
+        netplayUi.openRooms();
+      }
+    });
+  }
   // Clicar em Netplay na coluna da biblioteca liga a lista ao vivo.
   els.consoleList.addEventListener('click', () => {
     if (catalog.selected === 'netplay') netplayUi.openRooms();
@@ -5206,10 +5257,16 @@ function wireUi() {
   els.netplayDelay.addEventListener('change', () => netplayUi.delayChanged());
   netplayUi.syncDelayControls();
   try {
-    els.netplayUrl.value = localStorage.getItem('netplay-url') ||
-      (location.protocol === 'https:'
-        ? 'wss://' + location.host + '/netplay'
-        : 'ws://127.0.0.1:3000/netplay');
+    /* Pages é estático (sem websocket na própria origem):
+       defaultNetplayUrl migra o wss://*.github.io/netplay
+       salvo pelo padrão antigo p/ o servidor local e aceita
+       ?netplay=wss%3A%2F%2Fhost%2Fnetplay p/ servidor público. */
+    els.netplayUrl.value = window.Netplay && window.Netplay.defaultNetplayUrl
+      ? window.Netplay.defaultNetplayUrl(
+          location, localStorage.getItem('netplay-url'), location.search)
+      : 'ws://127.0.0.1:3000/netplay';
+    try { localStorage.setItem('netplay-url', els.netplayUrl.value); }
+    catch (e) { /* privado */ }
     els.netplayRoom.value = localStorage.getItem('netplay-room') || '';
     els.netplayName.value = localStorage.getItem('netplay-name') || '';
     els.netplayTurn.value = localStorage.getItem('netplay-turn') || '';
@@ -5231,6 +5288,7 @@ function wireUi() {
     els.roomsUrl.value = els.netplayUrl.value;
   } catch (e) {
     els.netplayUrl.value = 'ws://127.0.0.1:3000/netplay';
+    els.roomsUrl.value = els.netplayUrl.value;
   }
   $('btn-panel-close').addEventListener('click', () => { els.panel.hidden = true; });
 
