@@ -1423,6 +1423,11 @@
     this._stabCfg = Object.assign({}, STABILIZE_DEFAULTS,
       opts.stabilize || {});
     this._stab = null;      // estabilização automática em curso
+    this._relaySyncQueue = []; // NSY1 no relay, com ritmo (ver sendSync)
+    this._relaySyncTimer = null;
+    this._relaySyncNextAt = 0;
+    this._relaySyncPerSec = Math.max(30, Math.min(240,
+      opts.relaySyncPerSec || 200));
     this._stabTimer = null;
     this._syncPhasePrev = null;
   }
@@ -2384,8 +2389,6 @@
       pc.ondatachannel = function (ev) { self._wireChannel(peer, ev.channel); };
       pc.onconnectionstatechange = function () {
         if (pc.connectionState === 'failed') {
-          self._logDisconnect('P2P com jogador ' + (peer.player + 1) +
-            ' falhou (ICE failed — NAT restrito sem TURN?)');
           self._requestFallback('ICE falhou (NAT restrito sem servidor TURN)');
         } else if (pc.connectionState === 'disconnected' && self.state === 'playing') {
           self._status('playing', 'conexão P2P oscilando (disconnected) — lockstep segura nos stalls');
@@ -2410,12 +2413,26 @@
     // Prazo p/ o P2P fechar; estourou -> fallback declarado.
     if (this._p2pTimer) clearTimeout(this._p2pTimer);
     var timeout = (this._cfg && this._cfg.p2pTimeoutMs) || 12000;
-    this._p2pTimer = setTimeout(function () {
-      if (self.transport === 'webrtc' && self.state !== 'playing' && !self._channelsReady()) {
-        self._requestFallback('P2P não conectou em ' + Math.round(timeout / 1000) +
+    var armP2pTimer = function () {
+      self._p2pTimer = setTimeout(function () {
+        if (self.transport !== 'webrtc' || self.state === 'playing' ||
+            self._channelsReady()) return;
+        // Transferência temporária andando/concluída prova que o
+        // P2P abriu: não derruba p/ relay só porque hello/begin
+        // demorou (guest abrindo o jogo no worker). Espera mais.
+        if (self._p2pEstablished() || self._sendingGame ||
+            self._gameState === 'receiving' ||
+            self._gameState === 'verifying' || self._gameReady ||
+            self._receivedTemporary) {
+          armP2pTimer();
+          return;
+        }
+        self._requestFallback('P2P não conectou em ' +
+          Math.round(timeout / 1000) +
           's (NAT/firewall; configure um TURN p/ esses casos)');
-      }
-    }, timeout);
+      }, timeout);
+    };
+    armP2pTimer();
   };
 
   NetplaySession.prototype._wireChannel = function (peer, channel) {
@@ -2501,8 +2518,6 @@
       pc.ondatachannel = function (ev) { self._wireChannel(peer, ev.channel); };
       pc.onconnectionstatechange = function () {
         if (pc.connectionState === 'failed') {
-          self._logDisconnect('P2P com jogador ' + (peer.player + 1) +
-            ' falhou (ICE failed — NAT restrito sem TURN?)');
           self._requestFallback('ICE falhou (NAT restrito sem servidor TURN)');
         }
       };
@@ -2525,8 +2540,36 @@
     }
   };
 
+  /* P2P já provado: algum DataChannel aberto (ctl/game/inputs).
+     ICE failed tardio do navegador não pode trocar uma sessão
+     saudável — transferência concluída/jogo rodando — p/ relay
+     (regressão sala mkj479: caiu em relay, sync estourou o
+     limite do servidor e o host saiu). Canal que fecha de
+     verdade é tratado no onclose. */
+  NetplaySession.prototype._p2pEstablished = function () {
+    var open = false;
+    this.peers.forEach(function (peer) {
+      [peer.ctl, peer.game, peer.inputs].forEach(function (ch) {
+        if (ch && ch.readyState === 'open') open = true;
+      });
+    });
+    return open;
+  };
+
   NetplaySession.prototype._requestFallback = function (reason) {
     if (this.transport !== 'webrtc') return;
+    if (this._p2pEstablished() || this._beginStarted ||
+        this.state === 'playing' || this._gameReady ||
+        this._receivedTemporary || this._sendingGame ||
+        this._gameState === 'receiving' ||
+        this._gameState === 'verifying') {
+      try {
+        console.log('[netplay] fallback relay ignorado (' + reason +
+          '): P2P já estabelecido, sessão segue WebRTC | ' +
+          this._disconnectContext());
+      } catch (e) { /* ok */ }
+      return;
+    }
     this.fallbackReason = reason;
     if (this._p2pTimer) { clearTimeout(this._p2pTimer); this._p2pTimer = null; }
     if (this.ws && this.ws.readyState === 1) {
@@ -3217,13 +3260,14 @@
         return;
       }
       if (code !== 0) {
-        self._status('error', code === -8
+        var beginReason = code === -8
           ? 'Top Gear câmera por jogador é p/ 2 jogadores nesta ROM ' +
             '(piloto index 0..19) — crie sala de 2 jogadores'
           : 'core recusou iniciar o netplay de ' +
             self.playerCount + ' jogadores como jogador ' +
-            (self.player + 1) + ' (código ' + code + ')');
-        self.disconnect();
+            (self.player + 1) + ' (código ' + code + ')';
+        self._status('error', beginReason);
+        self.disconnect(false, beginReason);
         return;
       }
       self._status('playing', 'netplay rodando via ' +
@@ -3366,19 +3410,71 @@
     this._observeDelay();
     this._emitStats(false);
   };
-  NetplaySession.prototype.noteCoreError = function (code) {
-    this._status('error', 'netplay: ' + (ERROR_TEXT[String(code)] || ('erro ' + code)));
-    this.disconnect();
+  NetplaySession.prototype.noteCoreError = function (code, message) {
+    var detail = message || ERROR_TEXT[String(code)] || ('erro ' + code);
+    var reason = 'erro do core ' + code + ': ' + detail;
+    this._status('error', 'netplay: ' + reason);
+    this.disconnect(false, reason);
   };
 
   /* Barreira de sincronização: mensagens NSY1 do core p/ os peers
      (canal game do WebRTC; relay só no fallback declarado) e as
      que chegam p/ o core (direto ou via worker). */
+  /* Relay: NSY1 com ritmo. Estado SNES ~800 chunks de 1088 B;
+     sem ritmo o core despeja dezenas/quadro e o servidor de
+     salas fecha o host por >300 mensagens/s (inputs a 60/s +
+     ping já ocupam parte do teto) — regressão mkj479, stalls
+     8800 e host desconectado. 200/s deixa folga p/ input/ctl e
+     entrega o estado em ~4 s, dentro da barreira de 60 s. */
+  NetplaySession.prototype._drainRelaySync = function () {
+    var self = this;
+    if (this._relaySyncTimer) return;
+    var step = function () {
+      self._relaySyncTimer = null;
+      if (self.transport === 'webrtc' || !self.ws ||
+          self.ws.readyState !== 1) {
+        self._relaySyncQueue.length = 0;
+        return;
+      }
+      var nowMs = Date.now();
+      var wait = self._relaySyncNextAt - nowMs;
+      if (wait > 0) {
+        self._relaySyncTimer = setTimeout(step, wait);
+        return;
+      }
+      // Lotes de 25 ms: mesmo ritmo médio, sem um timer por chunk
+      // (aba/VM contendida atrasava o timer e o estado demorava).
+      var batch = Math.max(1, Math.round(self._relaySyncPerSec / 40));
+      // Timer atrasado (aba/VM contendida) recupera até 8 lotes;
+      // teto continua muito abaixo das 300 msg/s do servidor.
+      if (self._relaySyncNextAt) {
+        var due = Math.floor((nowMs - self._relaySyncNextAt) / 25) + 1;
+        batch *= Math.max(1, Math.min(8, due));
+      }
+      var first = self.peers.values().next().value;
+      for (var i = 0; i < batch && self._relaySyncQueue.length; i++) {
+        var bytes = self._relaySyncQueue.shift();
+        if (first && bytes) self._sendToPeer(first, 'inputs', bytes);
+      }
+      self._relaySyncNextAt = (self._relaySyncNextAt || nowMs) +
+        25 * Math.max(1, Math.min(8,
+          Math.floor((nowMs - (self._relaySyncNextAt || nowMs)) / 25) + 1));
+      if (self._relaySyncNextAt <= nowMs) {
+        self._relaySyncNextAt = nowMs + 25;
+      }
+      if (self._relaySyncQueue.length) {
+        self._relaySyncTimer = setTimeout(step,
+          Math.max(0, self._relaySyncNextAt - Date.now()));
+      }
+    };
+    step();
+  };
+
   NetplaySession.prototype.sendSync = function (toMask, bytes) {
     var self = this;
     if (this.transport !== 'webrtc') {
-      var first = this.peers.values().next().value;
-      if (first) this._sendToPeer(first, 'inputs', bytes);
+      this._relaySyncQueue.push(new Uint8Array(bytes));
+      this._drainRelaySync();
       return;
     }
     this.peers.forEach(function (peer) {
@@ -3396,9 +3492,10 @@
     this._drainSync();
     if (code === -10) {
       var st = core.syncStatus ? core.syncStatus() : null;
-      this._status('error', 'sincronização falhou: ' +
-        (st && st.text ? st.text : 'erro ' + code));
-      this.disconnect();
+      var syncReason = 'sincronização falhou: ' +
+        (st && st.text ? st.text : 'erro ' + code);
+      this._status('error', syncReason);
+      this.disconnect(false, syncReason);
     }
   };
   NetplaySession.prototype._drainSync = function () {
@@ -3472,8 +3569,9 @@
       var pkt = core.submit(buttons, ax, ay);
       if (pkt) this.sendPacket(pkt); // null = pausado na barreira
     } catch (e) {
-      this._status('error', 'netplay: ' + e.message);
-      this.disconnect();
+      var tickReason = 'erro do core ao enviar input: ' + e.message;
+      this._status('error', 'netplay: ' + tickReason);
+      this.disconnect(false, tickReason);
       return null;
     }
     var ran = core.tick(3);
@@ -3587,15 +3685,26 @@
     return true;
   };
 
-  NetplaySession.prototype.disconnect = function (silent) {
-    var motivoProprio = silent
-      ? 'desconexão interna (reconexão/limpeza)'
-      : 'desconectei pelo botão Desconectar (manual)';
+  /* disconnect(true) = limpeza interna; disconnect() = botão
+     Desconectar (manual, só UI); disconnect(false, motivo) =
+     erro interno com o motivo REAL — nunca fingir manual
+     (regressão mkj479: erro do core virava 'manual' no log do
+     servidor e escondia a causa). */
+  NetplaySession.prototype.disconnect = function (silent, reason) {
+    if (typeof silent === 'string') { reason = silent; silent = false; }
+    var motivoProprio = reason
+      ? String(reason).slice(0, 240)
+      : silent
+        ? 'desconexão interna (reconexão/limpeza)'
+        : 'desconectei pelo botão Desconectar (manual)';
     if (this.ws || this.player >= 0 || this.isActive()) {
       this._logDisconnect(motivoProprio);
     }
     this._stabCancel();
     this._stopTimers();
+    if (this._relaySyncTimer) clearTimeout(this._relaySyncTimer);
+    this._relaySyncTimer = null;
+    this._relaySyncQueue.length = 0;
     if (this.state === 'playing') {
       this._broadcastCtl({ t: 'ctl', kind: 'bye' });
       this._coreEnd();

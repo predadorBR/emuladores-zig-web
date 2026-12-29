@@ -3078,8 +3078,14 @@ const netplayUi = {
     this.start(this.cfg({ create: false, room: code,
       createIfMissing: this.hasLocalNetplayGame() }));
   },
-  disconnect() {
-    if (this.session) { this.session.disconnect(); this.session = null; }
+  disconnect(reason) {
+    if (this.session) {
+      // Sem motivo = botão Desconectar (manual de verdade);
+      // troca de jogo/erro interno passa o motivo real.
+      if (reason) this.session.disconnect(false, reason);
+      else this.session.disconnect();
+      this.session = null;
+    }
     this.state = 'idle';
     this.player = -1;
     els.btnNetplayDisconnect.hidden = true;
@@ -3709,7 +3715,7 @@ const workerHost = {
             msg.stats.sync.target);
         }
       } else if (msg.type === 'np-error') {
-        if (netplayUi.session) netplayUi.session.noteCoreError(msg.code);
+        if (netplayUi.session) netplayUi.session.noteCoreError(msg.code, msg.message);
       } else if (msg.type === 'log') {
         diagLog('[worker] ' + msg.text);
       }
@@ -4053,7 +4059,7 @@ async function openGameBytes(name, gameBuffer, system, biosOverride, opts) {
      jogo não pode carregar o guardado velho por cima do progresso. */
   await flushNdsSaveNow('trocar de jogo');
   if (netplayUi.session && !opts.keepNetplay) {
-    netplayUi.disconnect(); // jogo novo: sala antiga cai
+    netplayUi.disconnect('troca de jogo: abri outro jogo e a sala antiga caiu');
   }
   if (!opts.disc && state.discRange) {
     /* Trocou p/ jogo sem disco sob demanda: cancela leitores
