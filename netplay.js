@@ -643,6 +643,12 @@
               (performance.now() >>> 0))
           : ex.emu_netplay_submit(buttons, ax || 0, ay || 0);
         if (len === -9) return null; // barreira de sincronização: pausado
+        // Wasm anterior mapeava HostPaused p/ -2 genérico; a pausa
+        // do host (estabilização/manual) NÃO é erro: sem pacote
+        // neste tick. Jogar exceção aqui matava o laço do worker
+        // e os quadros nunca retomavam depois do resume.
+        if (len === -2 && typeof ex.emu_netplay_host_paused === 'function' &&
+            ex.emu_netplay_host_paused() === 1) return null;
         if (len <= 0) throw new Error('emu_netplay_submit retornou ' + len);
         return readBytes(ex.emu_netplay_packet_ptr(), len);
       },
@@ -757,6 +763,7 @@
       stats: function () {
         return {
           frames: ex.emu_netplay_stat_frames(),
+          nextFrame: this.nextFrame ? this.nextFrame() : null,
           stalls: ex.emu_netplay_stat_stalls(),
           maxStallStreak: ex.emu_netplay_stat_max_stall(),
           delay: ex.emu_netplay_stat_delay(),
@@ -1424,6 +1431,7 @@
       opts.stabilize || {});
     this._stab = null;      // estabilização automática em curso
     this._relaySyncQueue = []; // NSY1 no relay, com ritmo (ver sendSync)
+    this._relaySyncQueued = new Set(); // dedupe de retransmissão na fila
     this._relaySyncTimer = null;
     this._relaySyncNextAt = 0;
     this._relaySyncPerSec = Math.max(30, Math.min(240,
@@ -1513,6 +1521,43 @@
     if (this.player !== 0 || this.state !== 'playing') return false;
     if (this._stab && !attempt) return false; // já estabilizando
     attempt = attempt || 1;
+    // Só pausa depois que TODOS confirmaram fase 0 (ctl
+    // sync-ready): no relay o host sai da barreira antes do
+    // guest receber o resume NSY1; pausar/retomar nesse meio
+    // fazia o guest perder inputs e congelar em poucos quadros.
+    // Guest antigo sem ack: prazo de 10 s e estabiliza mesmo assim.
+    if (attempt === 1 && !this._stabForce && this.peers.size) {
+      var target = this._syncTargetLast || 0;
+      var ready = 0;
+      var self0 = this;
+      this.peers.forEach(function (peer) {
+        var t = self0._syncReady && self0._syncReady.get(peer.player);
+        if (t != null && t >= target) ready++;
+      });
+      if (ready < this.peers.size) {
+        if (!this._stabPending) {
+          this._stabPending = { reason: reason, target: target,
+            deadline: this.now() + 10000 };
+          this._logStabilize('aguardando-guest-sincronizado', 1,
+            reason + '; ' + ready + '/' + this.peers.size +
+            ' confirmaram fase 0 (alvo ' + target + ')');
+          var self1 = this;
+          this._stabWaitTimer = setTimeout(function () {
+            self1._stabWaitTimer = null;
+            var pend = self1._stabPending;
+            self1._stabPending = null;
+            if (pend && self1.state === 'playing') {
+              self1._stabForce = true;
+              self1._beginStabilize(pend.reason +
+                ' (guest não confirmou em 10 s)', 1);
+              self1._stabForce = false;
+            }
+          }, 10000);
+          if (this._stabWaitTimer.unref) this._stabWaitTimer.unref();
+        }
+        return true;
+      }
+    }
     var stats = this._coreStats || {};
     this._stab = { attempt: attempt, phase: 'paused',
       reason: reason, startedAt: this.now(),
@@ -1613,7 +1658,10 @@
   };
   NetplaySession.prototype._stabCancel = function () {
     if (this._stabTimer) clearTimeout(this._stabTimer);
+    if (this._stabWaitTimer) clearTimeout(this._stabWaitTimer);
     this._stabTimer = null;
+    this._stabWaitTimer = null;
+    this._stabPending = null;
     this._stab = null;
   };
   NetplaySession.prototype.currentDelay = function () {
@@ -1858,8 +1906,14 @@
   /* Host: anuncia drop/pausa/resume p/ um quadro futuro
      combinado (margem p/ o ctl chegar) e aplica aqui. */
   NetplaySession.prototype._hostSessionCtl = function (kind, player, extra) {
-    var frames = (this._coreStats && this._coreStats.frames) || 0;
-    var frame = frames + this.currentDelay() + 30;
+    // Quadro ABSOLUTO do core (next_exec), não frames da sessão:
+    // depois da barreira o exec já está no alvo (~600+) e pausar
+    // em frames+delay+30 (~34) virava pausa imediata via
+    // max(frame,next_exec), sem margem p/ o ctl chegar.
+    var st = this._coreStats || {};
+    var base = st.nextFrame != null ? st.nextFrame
+      : ((st.sync && st.sync.target) || 0) + (st.frames || 0);
+    var frame = base + this.currentDelay() + 30;
     var msg = { t: 'ctl', kind: kind, player: player, frame: frame };
     if (extra) {
       msg.auto = !!extra.auto;
@@ -3033,7 +3087,12 @@
     this._trackInputGap(from != null ? from : (pkt ? pkt.player : null),
       bytes);
     if (this.remoteCore) {
-      this.onCorePacket(bytes);
+      // Worker valida o slot: sem remetente ele assumia jogador 0
+      // e o host derrubava a sessão ao receber input do guest
+      // (SlotMismatch -8). Relay não traz remetente, mas o pacote
+      // NPK se identifica em pkt.player.
+      this.onCorePacket(bytes, from != null ? from :
+        (pkt ? pkt.player : 0));
     } else if (this._core()) {
       var code = this._core().receive(bytes);
       if (code !== 0) this.noteCoreError(code);
@@ -3050,6 +3109,17 @@
     var start = pkt.frame - pkt.count + 1;
     if (peer.nextRemoteFrame == null) {
       peer.nextRemoteFrame = pkt.frame + 1;
+      // Primeiro pacote já depois do início combinado
+      // (alvo+delay): os anteriores se perderam no meio da
+      // barreira — pede resend deles, senão o lockstep trava
+      // esperando um quadro que nunca chega.
+      var expectedStart = this._syncTargetLast != null
+        ? this._syncTargetLast + this.currentDelay() : null;
+      if (expectedStart != null && start > expectedStart) {
+        peer.lastResendAt = this.now();
+        this._sendToPeer(peer, 'ctl', JSON.stringify(
+          { t: 'ctl', kind: 'resend', fromFrame: expectedStart }));
+      }
       return;
     }
     if (start > peer.nextRemoteFrame) {
@@ -3084,13 +3154,19 @@
       }
     } else if (msg.kind === 'resend') {
       // Reenvia pacotes guardados que cobrem o buraco pedido.
-      var peer = this.peers.get(from);
+      // Relay: remetente vem em msg.from (from pode ser null).
+      var peer = this.peers.get(from != null ? from : msg.from);
       if (!peer) return;
       var fromFrame = msg.fromFrame | 0;
       var sent = 0;
-      for (var i = 0; i < this._sentPackets.length && sent < 32; i++) {
+      // Teto alto: na entrada o host amostra até o lead máximo
+      // (121 quadros) enquanto o guest ainda está na barreira e
+      // descarta esses inputs (sync_paused); reenviar só 32
+      // fazia o guest andar 32 quadros e travar no seguinte,
+      // sem novo pedido (o gap já tinha sido "visto").
+      for (var i = 0; i < this._sentPackets.length && sent < 256; i++) {
         var item = this._sentPackets[i];
-        if (item.frame >= fromFrame && item.frame < fromFrame + 64) {
+        if (item.frame >= fromFrame && item.frame < fromFrame + 256) {
           this._sendToPeer(peer, 'inputs', item.bytes);
           sent++;
         }
@@ -3141,11 +3217,35 @@
           'transferência do jogo temporário recusada pelo host');
       }
       // game-error de outro guest não é p/ mim: ignora.
+    } else if (msg.kind === 'sync-ready') {
+      if (this.player === 0 && from > 0) {
+        if (!this._syncReady) this._syncReady = new Map();
+        this._syncReady.set(from, msg.target | 0);
+        var pend = this._stabPending;
+        if (pend) {
+          var ready2 = 0;
+          var self2 = this;
+          this.peers.forEach(function (peer) {
+            var t = self2._syncReady.get(peer.player);
+            if (t != null && t >= pend.target) ready2++;
+          });
+          if (ready2 >= this.peers.size) {
+            this._stabPending = null;
+            if (this._stabWaitTimer) clearTimeout(this._stabWaitTimer);
+            this._stabWaitTimer = null;
+            this._beginStabilize(pend.reason, 1);
+          }
+        }
+      }
     } else if (msg.kind === 'drop-player' ||
         msg.kind === 'host-pause' || msg.kind === 'host-resume') {
       // Controle de sessão é do host: guest aplica o mesmo
       // quadro; anúncio de outro guest é ignorado.
-      if (from === 0 && this.player > 0 && this.state === 'playing') {
+      // Aceita também em handshake: a estabilização do host pode
+      // anunciar pausa/retomada enquanto o guest ainda está na
+      // fase 5 da barreira; ignorar o resume congelava o guest.
+      if (from === 0 && this.player > 0 &&
+          (this.state === 'playing' || this.state === 'handshake')) {
         this._applySessionCtl(msg.kind, msg.player | 0, msg.frame | 0,
           { auto: !!msg.auto, attempt: msg.attempt | 0,
             reason: msg.reason || '' });
@@ -3426,6 +3526,17 @@
      ping já ocupam parte do teto) — regressão mkj479, stalls
      8800 e host desconectado. 200/s deixa folga p/ input/ctl e
      entrega o estado em ~4 s, dentro da barreira de 60 s. */
+  function relaySyncKey(bytes) {
+    if (!bytes || bytes.length < 48 ||
+        bytes[0] !== 0x4e || bytes[1] !== 0x53 ||
+        bytes[2] !== 0x59 || bytes[3] !== 0x31) return null;
+    var v = new DataView(bytes.buffer, bytes.byteOffset,
+      bytes.byteLength);
+    // kind + sync_id + chunk/base: retransmissão do mesmo chunk
+    // ainda na fila é duplicado puro.
+    return bytes[4] + ':' + v.getUint32(8, true) + ':' +
+      v.getUint32(40, true) + ':' + v.getUint32(44, true);
+  }
   NetplaySession.prototype._drainRelaySync = function () {
     var self = this;
     if (this._relaySyncTimer) return;
@@ -3434,6 +3545,7 @@
       if (self.transport === 'webrtc' || !self.ws ||
           self.ws.readyState !== 1) {
         self._relaySyncQueue.length = 0;
+        if (self._relaySyncQueued) self._relaySyncQueued.clear();
         return;
       }
       var nowMs = Date.now();
@@ -3454,6 +3566,8 @@
       var first = self.peers.values().next().value;
       for (var i = 0; i < batch && self._relaySyncQueue.length; i++) {
         var bytes = self._relaySyncQueue.shift();
+        if (bytes && self._relaySyncQueued)
+          self._relaySyncQueued.delete(relaySyncKey(bytes));
         if (first && bytes) self._sendToPeer(first, 'inputs', bytes);
       }
       self._relaySyncNextAt = (self._relaySyncNextAt || nowMs) +
@@ -3473,7 +3587,14 @@
   NetplaySession.prototype.sendSync = function (toMask, bytes) {
     var self = this;
     if (this.transport !== 'webrtc') {
-      this._relaySyncQueue.push(new Uint8Array(bytes));
+      var copy = new Uint8Array(bytes);
+      var key = relaySyncKey(copy);
+      // Sem dedupe, a fila a 200/s atrasava >300 ms e o core
+      // retransmitia cada chunk dezenas de vezes p/ a mesma
+      // fila (5.708 envios p/ ~800 chunks, sync de ~20 s).
+      if (key && this._relaySyncQueued.has(key)) return;
+      if (key) this._relaySyncQueued.add(key);
+      this._relaySyncQueue.push(copy);
       this._drainRelaySync();
       return;
     }
@@ -3509,7 +3630,10 @@
     this._noteSyncPhase(pumped.phase, pumped.progress, pumped.target);
   };
   NetplaySession.prototype._noteSyncPhase = function (phase, progress, target) {
+    if (target) this._syncTargetLast = target;
     if (phase == null || phase === this._syncPhaseShown) return;
+    if (phase !== 0 && this.player === 0 && this._syncReady)
+      this._syncReady.clear();
     var prevPhase = this._syncPhasePrev;
     this._syncPhasePrev = phase;
     this._syncPhaseShown = phase;
@@ -3527,6 +3651,12 @@
         (this.transport === 'webrtc' ? 'WebRTC P2P' : 'relay (fallback declarado)') +
         ': você é o jogador ' + (this.player + 1) + ' de ' +
         this.playerCount + ' — mesma tela do host, controles chegando');
+      if (this.player > 0) {
+        var hostPeer = this.peers.get(0);
+        if (hostPeer) this._sendToPeer(hostPeer, 'ctl', JSON.stringify(
+          { t: 'ctl', kind: 'sync-ready',
+            target: this._syncTargetLast || target || 0 }));
+      }
       // Fim da barreira (entrada/resync): pausa automática do
       // host p/ estabilizar antes de liberar de vez (só host
       // comanda; guest recebe o host-pause automático).
@@ -3705,6 +3835,7 @@
     if (this._relaySyncTimer) clearTimeout(this._relaySyncTimer);
     this._relaySyncTimer = null;
     this._relaySyncQueue.length = 0;
+    if (this._relaySyncQueued) this._relaySyncQueued.clear();
     if (this.state === 'playing') {
       this._broadcastCtl({ t: 'ctl', kind: 'bye' });
       this._coreEnd();
