@@ -24,7 +24,7 @@
  * salas/sinalização: sem P2P (fallback relay) não há transferência.
  *
  * Canais por peer (mesh completa: um RTCPeerConnection por outro
- * jogador; sessão web de 2..4 jogadores — sala nasce com
+ * jogador; sessão web de 2..8 jogadores — sala nasce com
  * maxPlayers escolhido pelo host, padrão 2, e o jogo só começa
  * com a sala cheia, hello de TODOS conferido e o host mandando
  * start p/ cada guest; cada um manda o seu input p/ todos):
@@ -71,64 +71,170 @@
     return Number.isInteger(n) ? Math.max(1, Math.min(8, n)) : 2;
   }
 
-  /* Jogadores da sessão web: 2..4 (malha WebRTC completa; o core
-     aceita até 8, mas a casca web fecha em 4 — emu_netplay_*_n).
-     Padrão 2 p/ não mudar o fluxo de quem só clica em criar. */
-  var WEB_MAX_PLAYERS = 4;
+  /* Jogadores da sessão web: 2..8 (malha WebRTC completa: até
+     7 RTCPeerConnections por navegador; core e servidor aceitam
+     8 — emu_netplay_*_n). Padrão 2 p/ não mudar o fluxo de quem
+     só clica em criar. Sala acima de 8 é recusada, nunca truncada. */
+  var WEB_MAX_PLAYERS = 8;
   function clampPlayerCount(n) {
     n = parseInt(n, 10);
     return Number.isInteger(n)
       ? Math.max(2, Math.min(WEB_MAX_PLAYERS, n)) : 2;
   }
 
-  /* Delay adaptativo (opcional; manual é escolha do usuário):
-     usa RTT + jitter + perda de ping + stalls do core.
-     Sobe NA HORA que a recomendação sobe (ou stall/perda pede
-     colchão); desce devagar, só após `downSamples` amostras
-     seguidas recomendando menos (histerese, sem oscilar). */
+  /* Sistemas com netplay lockstep e teto de jogadores de cada
+     um (pads que o core lê): SNES/NES 2..8; arcades Konami
+     (TMNT) e Capcom CPS1 até 4; Neo Geo, Galaga, UMK3, PS1 e
+     Saturn (2 pads digitais, sem multitap), NDS e PSP (controle
+     compartilhado do console único) são 2P. Sala nasce do jogo aberto: maxPlayers acima do teto
+     do sistema é recusado claro (aqui, no core wasm e no
+     servidor), nunca truncado. Web só fala WebRTC (dropdown
+     travado na UI); UDP puro é só do cliente nativo. */
+  var SYSTEM_MAX_PLAYERS = {
+    snes: 8, nes: 8, konami: 4, capcom: 4, n64: 4,
+    neogeo: 2, galaga: 2, umk3: 2, ps1: 2, saturn: 2, nds: 2, psp: 2, megadrive: 2
+  };
+  var SYSTEM_ALIASES = {
+    'neo-geo': 'neogeo', 'neo_geo': 'neogeo',
+    cps1: 'capcom', 'capcom-cps1': 'capcom',
+    tmnt: 'konami', 'konami-tmnt': 'konami',
+    md: 'megadrive', genesis: 'megadrive', megadriver: 'megadrive',
+    z64: 'n64', v64: 'n64'
+  };
+  var NETPLAY_SYSTEMS_LABEL =
+    'SNES/NES (até 8P), N64 (até 4P), Mega Drive/PS1/Saturn/NDS/PSP (2P) e arcades Konami/Capcom ' +
+    '(até 4P), Neo Geo/Galaga/UMK3 (2P)';
+  function normalizeSystem(system) {
+    var s = String(system || '').trim().toLowerCase();
+    return SYSTEM_ALIASES[s] || s;
+  }
+  function systemMaxPlayers(system) {
+    var cap = SYSTEM_MAX_PLAYERS[normalizeSystem(system)];
+    return cap == null ? null : cap;
+  }
+  function isNetplaySystem(system) {
+    return systemMaxPlayers(system) != null;
+  }
+  /* Identidade de instância p/ a proteção "uma sala por
+     instância" do servidor (clientId): a página gera 1x e passa
+     em opts.clientId p/ toda sessão dela (outra aba tem a sua);
+     sem opts, cada NetplaySession gera a sua (testes simulam
+     vários peers no mesmo processo). Não é conta nem persiste. */
+  function makeClientId() {
+    {
+      var rand = '';
+      try {
+        var buf = new Uint8Array(9);
+        (typeof crypto !== 'undefined' && crypto.getRandomValues)
+          ? crypto.getRandomValues(buf)
+          : buf.forEach(function (_, i) {
+              buf[i] = Math.floor(Math.random() * 256);
+            });
+        buf.forEach(function (b) {
+          rand += b.toString(16).padStart(2, '0');
+        });
+      } catch (e) {
+        rand = Math.random().toString(16).slice(2, 20);
+      }
+      return 'web-' + rand;
+    }
+  }
+
+  /* Delay automático (checkbox Auto; manual 1..8 é escolha do
+     host): média de 1 MINUTO das amostras (RTT/jitter/perda/
+     stalls do pior peer). O valor vigente fica FIXADO entre
+     recálculos — nunca muda por frame/segundo/amostra; só no
+     fechamento da janela de 60 s ele recalcula pela média e
+     fixa o próximo valor por mais 1 minuto. A aplicação usa o
+     mecanismo existente do core (requestDelay/requestManualDelay:
+     subir segura via buffer, descer libera quadros extras, input
+     já enviado nunca é reetiquetado — sem dessincronizar). */
+  var AUTO_DELAY_WINDOW_MS = 60000;
   function AdaptiveDelayController(opts) {
     opts = opts || {};
     this.min = opts.min || 1;
     this.max = opts.max || 8;
     this.current = clampDelay(opts.initial || 2);
-    this.downSamples = opts.downSamples || 40; // ~20 s a 2 ping/s
-    this._downStreak = 0;
+    this.windowMs = opts.windowMs > 0 ? opts.windowMs : AUTO_DELAY_WINDOW_MS;
     this.recommended = this.current;
-    this.lastReason = 'inicial';
+    this.pendingRecommended = this.current;
+    this.lastReason = 'inicial (fixado até o recálculo de 1 min)';
+    this._resetWindow(null);
   }
-  AdaptiveDelayController.prototype.observe = function (sample) {
-    sample = sample || {};
-    var rec = recommendedDelay(sample.rttMs || 0, sample.jitterMs || 0, this.min, this.max);
-    var reason = 'RTT/jitter';
-    // Perda: pacote perdido custa ~1 quadro de espera; colchão extra.
-    if ((sample.lossRatio || 0) >= 0.05) { rec += 1; reason = 'perda de pacotes'; }
-    if ((sample.lossRatio || 0) >= 0.2) { rec += 1; reason = 'perda alta'; }
-    // Stall recente: o colchão atual não cobriu — sobe 1 já.
-    if ((sample.stallsDelta || 0) > 0 && rec <= this.current) {
-      rec = this.current + 1; reason = 'stall (input atrasou)';
+  AdaptiveDelayController.prototype._resetWindow = function (nowMs) {
+    this._windowStart = nowMs == null ? null : nowMs;
+    this._samples = 0;
+    this._sumRtt = 0;
+    this._sumJitter = 0;
+    this._sumLoss = 0;
+    this._stalls = 0;
+  };
+  AdaptiveDelayController.prototype.resetWindow = function (nowMs) {
+    this._resetWindow(nowMs == null ? null : nowMs);
+    this.pendingRecommended = this.current;
+    this.recommended = this.current;
+  };
+  /* Valor que a média da janela atual pediria (prévia; só vira
+     vigente no fechamento da janela). */
+  AdaptiveDelayController.prototype._fromAverages = function () {
+    if (!this._samples) return this.current;
+    var avgRtt = this._sumRtt / this._samples;
+    var avgJitter = this._sumJitter / this._samples;
+    var avgLoss = this._sumLoss / this._samples;
+    var rec = recommendedDelay(avgRtt, avgJitter, this.min, this.max);
+    var reason = 'média de 1 min (RTT ' + Math.round(avgRtt) +
+      ' ms, jitter ' + Math.round(avgJitter) + ' ms)';
+    if (avgLoss >= 0.05) { rec += 1; reason += ' + perda'; }
+    if (avgLoss >= 0.2) { rec += 1; reason += ' alta'; }
+    if (this._stalls > 0 && rec <= this.current) {
+      rec = this.current + 1; reason += ' + stall na janela';
     }
-    rec = Math.max(this.min, Math.min(this.max, rec));
-    this.recommended = rec;
-    if (rec > this.current) {
-      this.current = rec;
-      this._downStreak = 0;
-      this.lastReason = reason;
-    } else if (rec < this.current) {
-      this._downStreak++;
-      if (this._downStreak >= this.downSamples) {
-        this.current = rec;
-        this._downStreak = 0;
-        this.lastReason = 'conexão melhorou (descida lenta)';
-      }
-    } else {
-      this._downStreak = 0;
+    return { delay: Math.max(this.min, Math.min(this.max, rec)),
+      reason: reason };
+  };
+  AdaptiveDelayController.prototype.observe = function (sample, nowMs) {
+    sample = sample || {};
+    var now = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs
+      : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    if (this._windowStart == null) this._windowStart = now;
+    this._samples++;
+    this._sumRtt += sample.rttMs || 0;
+    this._sumJitter += sample.jitterMs || 0;
+    this._sumLoss += sample.lossRatio || 0;
+    this._stalls += Math.max(0, sample.stallsDelta || 0);
+    this.pendingRecommended = this._fromAverages().delay;
+    if (now - this._windowStart >= this.windowMs) {
+      var calc = this._fromAverages();
+      this.current = calc.delay;
+      this.recommended = this.current;
+      this.pendingRecommended = this.current;
+      this.lastReason = calc.reason;
+      this._resetWindow(now);
     }
     return this.current;
   };
+  /* ms até o próximo recálculo (null = janela ainda não abriu). */
+  AdaptiveDelayController.prototype.nextRecalcInMs = function (nowMs) {
+    if (this._windowStart == null) return null;
+    var now = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs
+      : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    return Math.max(0, this.windowMs - (now - this._windowStart));
+  };
   AdaptiveDelayController.prototype.setManual = function (frames) {
     this.current = clampDelay(frames);
-    this._downStreak = 0;
+    this.recommended = this.current;
+    this.pendingRecommended = this.current;
     this.lastReason = 'manual';
+    this._resetWindow(null);
+    return this.current;
+  };
+  /* Fixa o valor vigente (negociado/adotado do host) e reabre a
+     janela: o próximo recálculo é daqui a 1 minuto. */
+  AdaptiveDelayController.prototype.pin = function (frames, nowMs) {
+    this.current = clampDelay(frames);
+    this.recommended = this.current;
+    this.pendingRecommended = this.current;
+    this._resetWindow(nowMs == null ? null : nowMs);
     return this.current;
   };
 
@@ -166,6 +272,15 @@
     if (effective === 'relay-legacy') return 'relay (cliente legado)';
     return 'conectando…';
   }
+  /* Salas visíveis p/ a web: UDP puro é invisível na lista web
+     (só app nativo cria/vê/entra); WebRTC e relay legado aparecem.
+     Defesa em profundidade: servidor também filtra p/ client web
+     e recusa join/create UDP com transport-incompatible. */
+  function visibleRoomsForWeb(rooms) {
+    return (rooms || []).filter(function (room) {
+      return roomTransportBadge(room).canJoinWeb;
+    });
+  }
   function roomTransportBadge(room) {
     var t = normalizeRoomTransport(room);
     if (t.transport === 'udp') {
@@ -197,30 +312,34 @@
     var slot = tg.cameraSlot == null || tg.cameraSlot < 0
       ? (info.player == null ? -1 : info.player) : tg.cameraSlot;
     var text = 'Top Gear fullscreen · câmera ' +
-      (slot >= 0 ? 'jogador ' + (slot + 1) + ' (slot ' + slot + ')'
+      (slot >= 0 ? 'piloto index ' + slot
         : 'aguardando slot') +
       (tg.cameraApplied ? '' : ' · câmera NÃO aplicada (contrato do núcleo ausente)') +
-      (tg.modeApplied ? ' · hash sim/pelhero' : ' · hash dois níveis não ligado');
+      (tg.modeApplied ? ' · hash simB/pelheroB (20 slots)' : ' · hash dois níveis não ligado');
     var cls = tg.cameraApplied && tg.modeApplied ? 'good' : 'bad';
     if (info.desyncFrame != null && info.desyncFrame >= 0) {
       text += ' · DESYNC no quadro ' + info.desyncFrame;
       cls = 'bad';
     } else if (tg.hashSuspect) {
-      text += ' · suspeita de hash (sim)' +
+      text += ' · suspeita de hash (simB)' +
         (tg.hashSuspectFrame >= 0 ? ' no quadro ' + tg.hashSuspectFrame : '') +
-        ' — conferindo pelhero';
+        ' — conferindo pelheroB';
       cls = 'ok';
     }
-    return { player: -2, cls: cls, text: text };
+    return { player: -3, cls: cls, text: text };
   }
 
-  /* Modelo puro do overlay vertical de jogadores (testável sem DOM):
-     uma linha por jogador, ex. "Jogador 1 - 6 MS (você) · boa",
-     + linha de delay/transporte. Latência = RTT do ping pelo
-     DataChannel até aquele jogador (local = 0). */
+  /* Modelo puro do overlay vertical (testável sem DOM), formato
+     pedido: topo "delay 3F", lista "1 - 10ms" / "2 - 15ms" por
+     jogador (latência = RTT do ping até aquele jogador; local =
+     0ms), e abaixo a linha de transporte/stalls (relay fallback
+     continua declarado) + Top Gear quando houver. */
   function overlayModel(info) {
     info = info || {};
-    var lines = [];
+    var lines = [{
+      player: -1, cls: 'meta',
+      text: 'delay ' + (info.delay || '?') + 'F'
+    }];
     var players = (info.players || []).slice().sort(function (a, b) {
       return a.player - b.player;
     });
@@ -231,23 +350,22 @@
       lines.push({
         player: p.player,
         cls: q.cls,
-        text: 'Jogador ' + (p.player + 1) + ' - ' +
-          (ms == null ? '… MS' : ms + ' MS') +
-          (p.local ? ' (você)' : '') +
-          (p.name ? ' · ' + p.name : '') +
-          ' · ' + q.label
+        text: (p.player + 1) + ' - ' + (ms == null ? '…ms' : ms + 'ms')
       });
     });
     lines.push({
-      player: -1,
+      player: -2,
       cls: 'meta',
-      text: 'delay ' + (info.delay || '?') + ' quadro(s) ' +
-        (info.delayMode === 'manual' ? 'manual' : 'automático') +
+      text: (info.delayMode === 'manual' ? 'manual' : 'auto (média 1 min)') +
         ' · ' + transportLabel(
           info.effectiveTransport || info.transport,
           info.roomTransport || info.transport) +
         (info.stalls != null ? ' · stalls ' + info.stalls : '')
     });
+    if (info.transfer && info.transfer.text) {
+      lines.push({ player: -4, cls: 'transfer',
+        text: info.transfer.text });
+    }
     var tgLine = topGearLine(info);
     if (tgLine) lines.push(tgLine);
     return lines;
@@ -365,7 +483,7 @@
       return ptr;
     }
     /* Contagem >2 exige os exports *_n (player_count); wasm
-       antigo só faz 2P e recusa claro em vez de fingir 4P. */
+       antigo só faz 2P e recusa claro em vez de fingir 8P. */
     function counted(name, playerCount) {
       var count = clampPlayerCount(playerCount);
       if (count === 2) return { count: 2, fn: ex[name] };
@@ -405,7 +523,12 @@
           if (typeof ex.emu_free === 'function') ex.emu_free(ptr, remoteHello.length);
         }
       },
-      begin: function (player, delay, adaptive, checkFramebuffer, playerCount) {
+      begin: function (player, delay, adaptive, checkFramebuffer, playerCount, cameraIndex) {
+        if (typeof ex.emu_netplay_set_camera_index === 'function') {
+          var crc = ex.emu_netplay_set_camera_index(
+            cameraIndex == null ? -1 : cameraIndex);
+          if (crc !== 0) return crc;
+        }
         var c = counted('emu_netplay_begin', playerCount);
         return c.count === 2
           ? c.fn(player, delay, adaptive ? 1 : 0, checkFramebuffer ? 1 : 0)
@@ -433,6 +556,44 @@
         } finally {
           if (typeof ex.emu_free === 'function') ex.emu_free(ptr, bytes.length);
         }
+      },
+      /* Controle de sessão 8P: drop/pausa/resume no quadro
+         combinado pelo host. Wasm antigo: null/false. */
+      receiveFrom: function (player, bytes) {
+        if (typeof ex.emu_netplay_receive_from !== 'function')
+          return this.receive(bytes);
+        var ptr = writeBytes(bytes);
+        try {
+          return ex.emu_netplay_receive_from(player, ptr, bytes.length,
+            performance.now() >>> 0);
+        } finally {
+          if (typeof ex.emu_free === 'function') ex.emu_free(ptr, bytes.length);
+        }
+      },
+      dropPlayer: function (player, frame) {
+        if (typeof ex.emu_netplay_drop_player !== 'function') return false;
+        return ex.emu_netplay_drop_player(player,
+          frame >>> 0, Math.floor(frame / 4294967296)) === 1;
+      },
+      hostPause: function (frame) {
+        if (typeof ex.emu_netplay_host_pause !== 'function') return false;
+        ex.emu_netplay_host_pause(frame >>> 0,
+          Math.floor(frame / 4294967296));
+        return true;
+      },
+      hostResume: function () {
+        if (typeof ex.emu_netplay_host_resume !== 'function') return false;
+        ex.emu_netplay_host_resume();
+        return true;
+      },
+      hostPaused: function () {
+        return typeof ex.emu_netplay_host_paused === 'function' &&
+          ex.emu_netplay_host_paused() === 1;
+      },
+      nextFrame: function () {
+        if (typeof ex.emu_netplay_next_frame_lo !== 'function') return null;
+        return (ex.emu_netplay_next_frame_lo() >>> 0) +
+          (ex.emu_netplay_next_frame_hi() >>> 0) * 4294967296;
       },
       tick: function (maxFrames) { return ex.emu_netplay_tick(maxFrames || 3); },
       /* Barreira de sincronização por save state (NSY1): pump
@@ -531,7 +692,7 @@
   var GAME_TRANSFER_MAX_BYTES = 50 * 1024 * 1024; // 50 MiB
   var GAME_CHUNK_BYTES = 64 * 1024; // seguro p/ SCTP/DataChannel
   var GAME_CHUNK_HEADER_BYTES = 12; // 'NGC1' + índice u32 + offset u32
-  var GAME_SYSTEMS = ['snes', 'nes'];
+  var GAME_SYSTEMS = Object.keys(SYSTEM_MAX_PLAYERS);
 
   function formatMb(bytes) {
     return (bytes / 1048576).toFixed(1).replace('.', ',');
@@ -668,7 +829,7 @@
      false p/ o guest mostrar tamanho+hash e pedir o arquivo local. */
   function validateGameMeta(raw) {
     raw = raw || {};
-    var system = String(raw.system || '').toLowerCase();
+    var system = normalizeSystem(raw.system);
     // `size` é o nome interno/ctl; o servidor de salas anuncia
     // `sizeBytes` (gameMeta de netplay-server/src/protocol.js).
     var size = Number(raw.size != null ? raw.size : raw.sizeBytes);
@@ -676,7 +837,8 @@
     if (GAME_SYSTEMS.indexOf(system) < 0) {
       return { ok: false, code: 'unsupported-system',
         error: 'sistema "' + (system || '?') + '" não tem netplay ' +
-          '(só SNES/NES) — transferência temporária recusada' };
+          '(só ' + NETPLAY_SYSTEMS_LABEL + ') — transferência ' +
+          'temporária recusada' };
     }
     if (!Number.isInteger(size) || size <= 0) {
       return { ok: false, code: 'bad-meta',
@@ -693,6 +855,7 @@
     var meta = {
       name: sanitizeGameName(raw.name),
       system: system,
+      maxPlayers: SYSTEM_MAX_PLAYERS[system],
       size: size,
       sha256: sha256,
       chunkBytes: chunkBytes,
@@ -1021,14 +1184,17 @@
     this.ws = ws;
     ws.onopen = function () {
       self.onStatus('open', 'conectado ao servidor de salas');
-      ws.send(JSON.stringify({ t: 'list' }));
+      ws.send(JSON.stringify({ t: 'list', client: 'web',
+        transports: WEB_TRANSPORTS.slice() }));
     };
     ws.onmessage = function (ev) {
       if (typeof ev.data !== 'string') return;
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.t === 'rooms') {
-        self.rooms = msg.rooms || [];
+        // Sala UDP puro invisível na web, mesmo se um servidor
+        // antigo mandar a lista sem filtrar.
+        self.rooms = visibleRoomsForWeb(msg.rooms || []);
         self.onRooms(self.rooms);
       } else if (msg.t === 'error') {
         self.onStatus('error', 'servidor: ' + (msg.message || msg.code));
@@ -1044,7 +1210,8 @@
   };
   RoomBrowser.prototype.refresh = function () {
     if (this.ws && this.ws.readyState === 1) {
-      this.ws.send(JSON.stringify({ t: 'list' }));
+      this.ws.send(JSON.stringify({ t: 'list', client: 'web',
+        transports: WEB_TRANSPORTS.slice() }));
       return true;
     }
     return false;
@@ -1074,12 +1241,12 @@
        onStatus(state,text), onStats(stats), onRooms(rooms)
        socketFactory, rtcFactory (testes), now
      cfg (connect): create/room/url/name/game/system/delay… +
-       hasLocalGame  true = SNES/NES aberto; false = sem jogo (guest
+       hasLocalGame  true = jogo de netplay aberto; false = sem jogo (guest
                      pode receber temporário; host não cria sala);
                      undefined = legado (infere do core)
        localGame     {name,system,size,sha256,bytes?} do jogo aberto
                      (bytes só em memória, p/ host enviar até 50 MiB)
-       maxPlayers    2..4 ao criar a sala (padrão 2); quem entra
+       maxPlayers    2..teto do sistema ao criar (padrão 2); quem entra
                      adota o maxPlayers da sala e só começa com
                      ela cheia (hello de todos + start do host) */
   function NetplaySession(opts) {
@@ -1093,6 +1260,7 @@
     this.socketFactory = opts.socketFactory || function (url) { return new WebSocket(url); };
     this.rtcFactory = opts.rtcFactory || defaultRtcFactory;
     this._rtcInjected = !!opts.rtcFactory; // testes simulam RTC
+    this.clientId = opts.clientId || makeClientId();
     this.onStatus = opts.onStatus || function () {};
     this.onStats = opts.onStats || function () {};
     this.now = opts.now || function () {
@@ -1113,7 +1281,7 @@
     this.peers = new Map(); // player -> peer link/stats
     this.ws = null;
     this._cfg = null;
-    this.maxPlayers = 2;   // teto da sala (host escolhe 2..4)
+    this.maxPlayers = 2;   // teto da sala (host escolhe 2..8)
     this.playerCount = 2;  // jogadores da sessão (= sala cheia)
     this._helloSent = false; // hello já foi p/ TODOS os peers
     this._remoteHellos = new Map(); // player -> hello (malha)
@@ -1198,18 +1366,42 @@
   };
   NetplaySession.prototype.wantedDelay = function () { return this.currentDelay(); };
 
+  /* Em sala/conectado: criar ou entrar em outra sala é recusado
+     (a UI avisa em pt-BR e oferece o Desconectar ao lado do
+     transporte); só sai desconectando. */
+  NetplaySession.prototype.isActive = function () {
+    return ['connecting', 'waiting', 'transferring', 'handshake',
+      'playing'].includes(this.state);
+  };
   NetplaySession.prototype.connect = function (cfg) {
     var self = this;
+    if (this.isActive()) {
+      this.onStatus(this.state, 'você já está numa sala de netplay — ' +
+        'desconecte (botão Desconectar ao lado do transporte) antes ' +
+        'de criar ou entrar em outra sala');
+      return false;
+    }
     this.disconnect(true);
     cfg = cfg || {};
     this._cfg = cfg;
     this.delayMode = cfg.delayMode === 'manual' ? 'manual' : 'auto';
     this.manualDelay = clampDelay(cfg.manualDelay || 2);
+    // Escolha do host p/ a sala (delay é dele p/ todos): se a
+    // negociação do hello subir acima dela (guest antigo), o
+    // host impõe a escolha no begin e anuncia.
+    this._roomDelayChoice = cfg.create
+      ? { mode: this.delayMode,
+          frames: this.delayMode === 'manual' ? this.manualDelay : 2 }
+      : null;
     this.controller = new AdaptiveDelayController({
-      initial: this.delayMode === 'manual' ? this.manualDelay : 2
+      initial: this.delayMode === 'manual' ? this.manualDelay : 2,
+      windowMs: cfg.autoDelayWindowMs
     });
     this.checkFramebuffer = !!cfg.checkFramebuffer;
-    // Host escolhe 2..4 (padrão 2); guest adota o da sala no joined.
+    // Câmera Top Gear deste peer: -1 slot do jogador, 0..19 piloto.
+    this.cameraIndex = (cfg.cameraIndex == null ? -1
+      : Math.max(-1, Math.min(19, cfg.cameraIndex | 0)));
+    // Host escolhe 2..8 (padrão 2); guest adota o da sala no joined.
     this.maxPlayers = clampPlayerCount(cfg.maxPlayers);
     this.playerCount = this.maxPlayers;
     this._remoteHellos = new Map();
@@ -1234,15 +1426,39 @@
     this._gameReady = false;
     this._gameState = 'idle';
     this._receivedTemporary = false;
+    this._serverStatusSent = '';
     if (cfg.create && this._hasLocalGame === false) {
-      this._status('error', 'p/ criar sala abra um jogo SNES/NES primeiro — ' +
-        'sem jogo dá p/ entrar numa sala da lista e receber o jogo ' +
-        'temporário do host (até 50 MB)');
+      this._status('error', 'p/ criar sala abra um jogo de netplay ' +
+        'primeiro (' + NETPLAY_SYSTEMS_LABEL + ') — sem jogo dá p/ ' +
+        'entrar numa sala da lista e receber o jogo temporário do ' +
+        'host (até 50 MB)');
+      return false;
+    }
+    // Sala nasce do jogo: maxPlayers acima do teto do sistema
+    // (ex.: Neo Geo 4P, Konami 8P) recusa aqui, sem sinalizar.
+    var localSystem = (this._localGame && this._localGame.system) ||
+      normalizeSystem(cfg.system);
+    var localCap = systemMaxPlayers(localSystem);
+    if ((cfg.create || cfg.createIfMissing) && localCap != null &&
+        this.maxPlayers > localCap) {
+      this._status('error', 'sala de ' + localSystem + ' vai até ' +
+        localCap + ' jogadores (o jogo lê até ' + localCap +
+        ' pads) — escolha até ' + localCap + ' no seletor de ' +
+        'jogadores e crie de novo');
       return false;
     }
     var url = String(cfg.url || '').trim();
     if (!/^wss?:\/\//i.test(url)) {
       this._status('error', 'endereço do servidor deve começar com ws:// ou wss://');
+      return false;
+    }
+    // Web só WebRTC: criar força WebRTC no _openSignaling (cfg
+    // transport é ignorado); entrar em sala sabidamente UDP puro
+    // recusa aqui, sem sinalizar (servidor também recusa).
+    if (!cfg.create && (cfg.roomTransport === 'udp' ||
+        cfg.transport === 'udp')) {
+      this._status('error', 'sala UDP puro não aceita web — ' +
+        'escolha uma sala WebRTC na lista (UDP puro é só app nativo)');
       return false;
     }
     if (!cfg.create && !/^[A-Za-z0-9_-]{1,32}$/.test(String(cfg.room || ''))) {
@@ -1257,9 +1473,19 @@
     prepare.then(function (prep) {
       if (self.state !== 'connecting') return;
       if (!prep.supported) {
-        self._status('error', 'netplay só em SNES/NES: abra um jogo SNES/NES ' +
-          'p/ criar sala, ou entre sem jogo numa sala da lista p/ receber ' +
-          'o jogo temporário do host (até 50 MB)');
+        self._status('error', 'netplay só em ' + NETPLAY_SYSTEMS_LABEL +
+          ': abra um jogo desses p/ criar sala, ou entre sem jogo ' +
+          'numa sala da lista p/ receber o jogo temporário do host ' +
+          '(até 50 MB)');
+        return;
+      }
+      // Core diz o teto do jogo aberto (emu_netplay_max_players):
+      // criar acima dele recusa mesmo se a UI deixar passar.
+      if ((cfg.create || cfg.createIfMissing) &&
+          prep.maxPlayers >= 2 && self.maxPlayers > prep.maxPlayers) {
+        self._status('error', 'este jogo vai até ' + prep.maxPlayers +
+          ' jogadores no netplay — escolha até ' + prep.maxPlayers +
+          ' no seletor de jogadores e crie de novo');
         return;
       }
       self._gameHash = prep.gameHash || '';
@@ -1277,6 +1503,7 @@
     if (!core) return Promise.resolve({ supported: false, gameHash: '' });
     return Promise.resolve({
       supported: core.supported(),
+      maxPlayers: core.maxPlayers ? core.maxPlayers() : null,
       gameHash: core.gameHashHex ? core.gameHashHex() : '',
       topGear: core.topGear ? core.topGear() : null
     });
@@ -1307,12 +1534,12 @@
     // dois adaptativos brigando oscilariam o delay.
     if (this.remoteCore) {
       return this.remoteCore.begin(player, delay, this.checkFramebuffer,
-        this.playerCount);
+        this.playerCount, this.cameraIndex);
     }
     var core = this._core();
     if (!core) return Promise.reject(new Error('core sem jogo aberto'));
     return Promise.resolve(core.begin(player, delay, false,
-      this.checkFramebuffer, this.playerCount));
+      this.checkFramebuffer, this.playerCount, this.cameraIndex));
   };
   NetplaySession.prototype._coreEnd = function () {
     try {
@@ -1320,6 +1547,54 @@
       else if (this._core()) this._core().end();
     } catch (e) { /* já fechado */ }
   };
+  /* Aplica controle de sessão 8P no core (direto ou worker):
+     drop-player/host-pause/host-resume no quadro combinado. */
+  NetplaySession.prototype._coreSessionCtl = function (kind, player, frame) {
+    try {
+      if (this.remoteCore && this.remoteCore.sessionCtl) {
+        this.remoteCore.sessionCtl(kind, player, frame);
+      } else if (this._core()) {
+        var core = this._core();
+        if (kind === 'drop-player' && core.dropPlayer)
+          core.dropPlayer(player, frame);
+        else if (kind === 'host-pause' && core.hostPause)
+          core.hostPause(frame);
+        else if (kind === 'host-resume' && core.hostResume)
+          core.hostResume();
+      }
+    } catch (e) { /* core antigo sem o controle: status avisa */ }
+  };
+
+  NetplaySession.prototype._applySessionCtl = function (kind, player, frame) {
+    this._coreSessionCtl(kind, player, frame);
+    if (kind === 'drop-player') {
+      this._status('playing', 'jogador ' + (player + 1) +
+        ' caiu — sessão segue sem ele (slot neutro, pode voltar ' +
+        'pela sincronização)');
+    } else if (kind === 'host-pause') {
+      this._status('playing', 'host pausou a sessão no quadro ' +
+        frame + ' — aguardando o host retomar');
+    } else if (kind === 'host-resume') {
+      this._status('playing', 'host retomou a sessão — todos do mesmo quadro');
+    }
+    this._emitStats(true);
+  };
+
+  /* Host: anuncia drop/pausa/resume p/ um quadro futuro
+     combinado (margem p/ o ctl chegar) e aplica aqui. */
+  NetplaySession.prototype._hostSessionCtl = function (kind, player) {
+    var frames = (this._coreStats && this._coreStats.frames) || 0;
+    var frame = frames + this.currentDelay() + 30;
+    this._broadcastCtl({ t: 'ctl', kind: kind, player: player, frame: frame });
+    this._applySessionCtl(kind, player, frame);
+  };
+
+  NetplaySession.prototype.hostPauseResume = function (pause) {
+    if (this.player !== 0 || this.state !== 'playing') return false;
+    this._hostSessionCtl(pause ? 'host-pause' : 'host-resume', 0);
+    return true;
+  };
+
   NetplaySession.prototype._coreRequestDelay = function (frames) {
     try {
       if (this.remoteCore) this.remoteCore.requestDelay(frames);
@@ -1340,6 +1615,9 @@
       var base = {
         p2p: true,
         client: 'web',
+        // Uma sala por instância: servidor recusa segunda sala
+        // desta aba (already-in-room) mesmo em outra conexão.
+        clientId: self.clientId,
         transports: WEB_TRANSPORTS.slice(),
         name: cfg.name || '',
         game: cfg.game || '',
@@ -1451,10 +1729,31 @@
           return;
         }
         if (msg.iceServers && msg.iceServers.length) this._serverIce = msg.iceServers;
+        // Delay da sala é do host: guest adota já no joined
+        // (antes do hello negociar acima da escolha dele).
+        if (this.player > 0) {
+          var rd = (this.room && this.room.delay) || msg.delay;
+          var rm = (this.room && this.room.delayMode) || msg.delayMode;
+          if (rd) this._applyRoomDelay(rm, rd);
+        }
         // Tamanho da sessão = maxPlayers da SALA (quem entra numa
-        // sala 4P joga 4P mesmo com o seletor local em 2). Web
-        // fecha em 4: sala maior (ex.: nativo 5-8) recusa claro.
+        // sala 8P joga 8P mesmo com o seletor local em 2). Web
+        // fecha em 8: sala maior que isso recusa claro.
         var roomMax = this.room ? parseInt(this.room.maxPlayers, 10) : NaN;
+        // Sala maior que o teto do sistema dela (servidor antigo
+        // ou host mentiroso): recusa em vez de jogar com pad a mais.
+        var roomSystem = this.room
+          ? normalizeSystem(this.room.system ||
+              (this.room.gameMeta && this.room.gameMeta.system)) : '';
+        var roomCap = systemMaxPlayers(roomSystem);
+        if (Number.isInteger(roomMax) && roomCap != null &&
+            roomMax > roomCap) {
+          this.disconnect(true);
+          this._status('error', 'sala de ' + roomSystem + ' com ' +
+            roomMax + ' jogadores — esse sistema vai até ' + roomCap +
+            ' no netplay; entre numa sala de até ' + roomCap);
+          return;
+        }
         if (Number.isInteger(roomMax) && roomMax > WEB_MAX_PLAYERS) {
           this.disconnect(true);
           this._status('error', 'sala de ' + roomMax + ' jogadores — ' +
@@ -1483,7 +1782,7 @@
         }
         if (this.player === 0 && this._hasLocalGame === false) {
           this._failGame('você entrou como host sem jogo aberto — ' +
-            'abra um jogo SNES/NES p/ criar sala, ou entre numa sala ' +
+            'abra um jogo de netplay p/ criar sala, ou entre numa sala ' +
             'existente da lista p/ receber o jogo temporário');
           return;
         }
@@ -1532,6 +1831,19 @@
             ' jogadores) — esperando encher p/ começar…');
         }
         this._emitStats(true);
+        break;
+      }
+      case 'join-refused': {
+        // Servidor recusou um guest (ex.: jogo >50 MiB sem o
+        // mesmo arquivo): host fica sabendo o motivo, sala
+        // segue aberta esperando outro jogador.
+        if (msg.room) this.room = msg.room;
+        if (this.state !== 'playing') {
+          this._status('waiting', 'guest ' +
+            (msg.guestName || '') + ' recusado pelo servidor: ' +
+            (msg.message || msg.code || 'sem motivo') +
+            ' — sala segue aberta esperando jogador');
+        }
         break;
       }
       case 'peer': // legado
@@ -1584,7 +1896,47 @@
         this._emitStats(true);
         break;
       }
+      case 'room-updated':
+      case 'transfer-complete': {
+        // Host atualizou a sala / transferência concluiu:
+        // statusText é do servidor (nunca derivar aqui) e o
+        // delay vigente é o do host — guest aplica mesmo se o
+        // ctl P2P ainda não chegou.
+        if (msg.room) this.room = msg.room;
+        var updDelay = (msg.room && msg.room.delay) || msg.delay;
+        var updMode = (msg.room && msg.room.delayMode) || msg.delayMode;
+        if (updDelay) this._applyRoomDelay(updMode, updDelay);
+        if (msg.t === 'transfer-complete' &&
+            this.state !== 'playing' && this.state !== 'error') {
+          this._status(this.state === 'transferring'
+              ? 'handshake' : this.state,
+            'transferência temporária concluída — aguardando ' +
+            'sincronização' +
+            ((msg.room && msg.room.statusText)
+              ? ' (' + msg.room.statusText + ')' : ''));
+        }
+        this._emitStats(true);
+        break;
+      }
       case 'error': {
+        if (msg.code === 'already-in-room' && this.isActive()) {
+          // Segunda sala recusada: mostra a mensagem do
+          // servidor e mantém a sala atual (só sai pelo
+          // Desconectar ao lado do transporte).
+          this._status(this.state, msg.message ||
+            'você já está numa sala — desconecte antes de criar ' +
+            'ou entrar em outra sala');
+          break;
+        }
+        // Erro da notificação de status (servidor antigo sem
+        // status/transfer-complete, ou duplicada) não derruba
+        // uma sessão que já está sincronizando/jogando.
+        if (['not-ready', 'no-transfer', 'bad-status',
+             'bad-transfer-state'].includes(msg.code) &&
+            ['handshake', 'playing', 'transferring'].includes(this.state)) {
+          this._emitStats(true);
+          break;
+        }
         this._status('error', 'servidor: ' + (msg.message || msg.code || 'erro'));
         break;
       }
@@ -1629,6 +1981,15 @@
       try { if (peer.inputs) peer.inputs.close(); } catch (e) { /* ok */ }
       try { if (peer.pc) peer.pc.close(); } catch (e) { /* ok */ }
       this.peers.delete(left);
+    }
+    if (this.state === 'playing' && left > 0 && this.playerCount > 2) {
+      // Guest caiu no meio (3-8P): host anuncia o drop num
+      // quadro combinado e a sessão segue com os demais.
+      if (this.player === 0) this._hostSessionCtl('drop-player', left);
+      else this._status('playing', 'jogador ' + ((left | 0) + 1) +
+        ' caiu — aguardando o host anunciar a queda do slot');
+      this._emitStats(true);
+      return;
     }
     if (this.state === 'playing' || left === 0) {
       this._stopTimers();
@@ -1988,7 +2349,7 @@
       if (self._needsRemoteGame()) {
         self._failGame('o host não anunciou o jogo (cliente antigo ou ' +
           'sem jogo aberto?) — sem metadados+SHA-256 não dá p/ receber ' +
-          'o jogo temporário; abra o mesmo jogo SNES/NES localmente e ' +
+          'o jogo temporário; abra o mesmo jogo localmente e ' +
           'entre de novo');
       } else {
         // Guest com jogo + host antigo: segue o hello legado.
@@ -2099,7 +2460,7 @@
       if (self.state === 'error' || self.state === 'closed') return;
       if (!prep.supported) {
         self._failGame('o jogo temporário abriu mas o core não aceita ' +
-          'netplay nele (só SNES/NES) — sessão encerrada',
+          'netplay nele (só ' + NETPLAY_SYSTEMS_LABEL + ') — sessão encerrada',
           { kind: 'game-error', code: 'unsupported-core' });
         return;
       }
@@ -2111,6 +2472,9 @@
       try { self.onGameTransfer(null); } catch (e) { /* UI */ }
       self._sendCtlToHost({ t: 'ctl', kind: 'game-ready',
         sha256: meta.sha256, temporary: true });
+      // Servidor limpa o "aguardando transferência" da lista.
+      self._notifyServer({ t: 'transfer-complete',
+        sha256: meta.sha256 });
       self._status('handshake', 'jogo temporário "' + meta.name +
         '" conferido (SHA-256 ok) e aberto só nesta sessão — ' +
         'sincronizando…');
@@ -2387,6 +2751,11 @@
     } else if (msg.kind === 'delay') {
       var p = this.peers.get(from);
       if (p) { p.delay = msg.delay; p.delayMode = msg.delayMode; }
+      // Delay da sala é do HOST: anúncio dele aplica em todos;
+      // guest anunciando é ignorado (só overlay/stats).
+      if (from === 0 && this.player > 0) {
+        this._applyRoomDelay(msg.delayMode, msg.delay);
+      }
       this._emitStats(true);
     } else if (msg.kind === 'game-meta') {
       this._onGameMeta(from, msg.meta);
@@ -2425,8 +2794,21 @@
           'transferência do jogo temporário recusada pelo host');
       }
       // game-error de outro guest não é p/ mim: ignora.
+    } else if (msg.kind === 'drop-player' ||
+        msg.kind === 'host-pause' || msg.kind === 'host-resume') {
+      // Controle de sessão é do host: guest aplica o mesmo
+      // quadro; anúncio de outro guest é ignorado.
+      if (from === 0 && this.player > 0 && this.state === 'playing') {
+        this._applySessionCtl(msg.kind, msg.player | 0, msg.frame | 0);
+      }
     } else if (msg.kind === 'bye') {
-      if (this.state === 'playing' || from === 0) {
+      if (this.state === 'playing' && from > 0 && this.playerCount > 2) {
+        // Guest saiu no meio (3-8P): host anuncia o drop e a
+        // sessão segue; guest espera o anúncio do host.
+        if (this.player === 0) this._hostSessionCtl('drop-player', from);
+        else this._status('playing', 'jogador ' + (from + 1) +
+          ' saiu — aguardando o host anunciar a queda do slot');
+      } else if (this.state === 'playing' || from === 0) {
         this._stopTimers();
         this._coreEnd();
         this._status('closed', 'jogador ' + (from + 1) +
@@ -2439,7 +2821,8 @@
 
   /* Começa só com: sala cheia, meu hello enviado p/ todos, hello
      de TODOS recebido e negociado (mesmo jogo/sistema/contagem;
-     delay da sessão = maior pedido). Host manda start p/ cada
+     delay da sala = escolha do host; guest adota no joined e
+     o hello dele já carrega esse valor). Host manda start p/ cada
      guest e começa; guest começa no start do host. */
   NetplaySession.prototype._maybeStart = function () {
     var self = this;
@@ -2495,7 +2878,7 @@
           (bad ? ' (hash dele ' + bad.gameHash + ', seu ' +
             self._gameHash + ', jogadores dele ' + bad.playerCount +
             ', da sala ' + self.playerCount + ')' : '') +
-          ' — abram exatamente o mesmo arquivo SNES/NES numa sala ' +
+          ' — abram exatamente o mesmo arquivo numa sala ' +
           'do mesmo tamanho' +
           (self._remoteGameMeta
             ? ' (SHA-256 do host: ' + self._remoteGameMeta.sha256 + ')'
@@ -2505,7 +2888,8 @@
       }
       self._negotiated = true;
       self._negotiatedDelay = negotiated;
-      if (self.delayMode === 'auto') self.controller.current = negotiated;
+      self.controller.pin(negotiated, self.now());
+      if (self.delayMode === 'manual') self.manualDelay = negotiated;
       self._maybeStart();
     }).catch(function (e) {
       self._negotiating = false;
@@ -2529,7 +2913,7 @@
       if (code !== 0) {
         self._status('error', code === -8
           ? 'Top Gear câmera por jogador é p/ 2 jogadores nesta ROM ' +
-            '(slot 0/1) — crie sala de 2 jogadores'
+            '(piloto index 0..19) — crie sala de 2 jogadores'
           : 'core recusou iniciar o netplay de ' +
             self.playerCount + ' jogadores como jogador ' +
             (self.player + 1) + ' (código ' + code + ')');
@@ -2548,6 +2932,19 @@
           : '') +
         (self._receivedTemporary
           ? ' (jogo temporário do host, só nesta sessão)' : ''));
+      // Delay da sala é do host: negociação acima da escolha
+      // dele (guest antigo) é corrigida e anunciada p/ todos.
+      if (self.player === 0 && self._roomDelayChoice &&
+          delay !== self._roomDelayChoice.frames) {
+        self.delayMode = self._roomDelayChoice.mode;
+        self.manualDelay = self._roomDelayChoice.frames;
+        self.controller.pin(self._roomDelayChoice.frames, self.now());
+        self._coreRequestDelay(self._roomDelayChoice.frames);
+        self._broadcastCtl({ t: 'ctl', kind: 'delay',
+          delay: self._roomDelayChoice.frames,
+          delayMode: self.delayMode });
+        self._updateRoomDelay();
+      }
       self._startPing();
       self._emitStats(true);
     }).catch(function (e) {
@@ -2594,7 +2991,7 @@
   /* Ajuste de atraso por qualidade/desempenho da conexão:
      pior peer manda; stalls vêm das stats do core. */
   NetplaySession.prototype._observeDelay = function () {
-    if (this.state !== 'playing' || this.delayMode !== 'auto') return;
+    if (this.state !== 'playing' || this.delayMode !== 'auto' || this.player !== 0) return; // AUTO é do host
     var worst = null;
     this.peers.forEach(function (peer) {
       if (peer.rttMs != null && (!worst || peer.rttMs > worst.rttMs)) worst = peer;
@@ -2607,7 +3004,7 @@
     var after = this.controller.observe({
       rttMs: worst.rttMs, jitterMs: worst.jitterMs,
       lossRatio: worst.lossRatio, stallsDelta: stallsDelta
-    });
+    }, this.now());
     if (after !== before) {
       this._coreRequestDelay(after);
       this._broadcastCtl({ t: 'ctl', kind: 'delay', delay: after, delayMode: 'auto' });
@@ -2616,6 +3013,35 @@
     }
   };
 
+  /* Status limpo da sala no servidor: sem avisar, a lista
+     ficava "aguardando transferência temporária" depois do
+     sync. Guest que recebeu o temporário avisa
+     transfer-complete (SHA-256 conferido); sincronizado/
+     jogando avisa {t:'status'}. Servidor antigo que recusa
+     não derruba a sessão (ver case 'error'). */
+  NetplaySession.prototype._notifyServer = function (obj) {
+    if (this.ws && this.ws.readyState === 1) {
+      try { this.ws.send(JSON.stringify(obj)); } catch (e) { /* ok */ }
+    }
+  };
+  NetplaySession.prototype._notifyServerStatus = function (status) {
+    if (this._serverStatusSent === status) return;
+    this._serverStatusSent = status;
+    this._notifyServer({ t: 'status', status: status });
+  };
+
+  /* Delay da sala anunciado pelo servidor/host: guest adota
+     (joined/room-updated) antes do hello, p/ a negociação não
+     subir acima da escolha do host. */
+  NetplaySession.prototype._applyRoomDelay = function (mode, frames) {
+    if (this.player <= 0 || !frames) return;
+    this.delayMode = mode === 'manual' ? 'manual' : 'auto';
+    var f = clampDelay(frames);
+    this.manualDelay = f;
+    this.controller.pin(f, this.now());
+    if (this.state === 'playing') this._coreRequestDelay(f);
+    this._emitStats(true);
+  };
   NetplaySession.prototype._updateRoomDelay = function () {
     if (this.player === 0 && this.ws && this.ws.readyState === 1) {
       this.ws.send(JSON.stringify({ t: 'update',
@@ -2682,7 +3108,11 @@
       'recebendo estado do host', 'sincronizado, aguardando todos',
       'aguardando o host pausar e enviar o estado',
       'sincronização falhou'];
+    if (phase === 5) {
+      this._notifyServerStatus('synced');
+    }
     if (phase === 0) {
+      this._notifyServerStatus('playing');
       this._status('playing', 'netplay sincronizado via ' +
         (this.transport === 'webrtc' ? 'WebRTC P2P' : 'relay (fallback declarado)') +
         ': você é o jogador ' + (this.player + 1) + ' de ' +
@@ -2774,6 +3204,10 @@
       delayMode: this.delayMode,
       delay: this.currentDelay(),
       recommended: this.controller.recommended,
+      delayPendingRecommended: this.controller.pendingRecommended,
+      delayAutoWindowMs: this.controller.windowMs,
+      delayNextRecalcMs: this.delayMode === 'auto'
+        ? this.controller.nextRecalcInMs(nowMs) : null,
       delayReason: this.controller.lastReason,
       rttMs: worst ? Math.round(worst.rttMs) : 0,
       jitterMs: worst ? Math.round(worst.jitterMs) : 0,
@@ -2803,20 +3237,33 @@
     this.onStats(stats);
   };
 
-  /* Troca delay na UI com a sessão rodando (auto liga/desliga). */
+  /* Troca delay na UI: o host escolhe ao criar a sala (dropdown
+     manual 1..8 + checkbox Auto) e pode ajustar na sala p/
+     TODOS (guest em sala não edita; só vê o vigente). Manual aplica na
+     hora; Auto fixa o vigente e só recalcula pela média de
+     1 min. Aplicação pelo requestDelay do core (buffer/quadros
+     extras, sem reetiquetar input — não dessincroniza) + aviso
+     ctl {kind:'delay'} aos peers; host também manda
+     {t:'update',delayMode,delay} p/ a lista de salas. */
   NetplaySession.prototype.setDelay = function (mode, manualDelay) {
+    if (this.isActive() && this.player > 0) return false; // delay é do host
     this.delayMode = mode === 'manual' ? 'manual' : 'auto';
     if (manualDelay) this.manualDelay = clampDelay(manualDelay);
     if (this.delayMode === 'manual') {
       this.controller.setManual(this.manualDelay);
       if (this.state === 'playing') this._coreRequestDelay(this.manualDelay);
-    } else if (this.state === 'playing') {
-      this._observeDelay();
+    } else {
+      // Auto liga fixando o valor vigente; janela de média nova.
+      this.controller.pin(this.controller.current, this.now());
+      if (this.state === 'playing') {
+        this._coreRequestDelay(this.controller.current);
+      }
     }
     this._broadcastCtl({ t: 'ctl', kind: 'delay',
       delay: this.currentDelay(), delayMode: this.delayMode });
     this._updateRoomDelay();
     this._emitStats(true);
+    return true;
   };
 
   NetplaySession.prototype.disconnect = function (silent) {
@@ -2876,7 +3323,14 @@
     clampDelay: clampDelay,
     clampPlayerCount: clampPlayerCount,
     WEB_MAX_PLAYERS: WEB_MAX_PLAYERS,
+    SYSTEM_MAX_PLAYERS: SYSTEM_MAX_PLAYERS,
+    NETPLAY_SYSTEMS_LABEL: NETPLAY_SYSTEMS_LABEL,
+    normalizeSystem: normalizeSystem,
+    systemMaxPlayers: systemMaxPlayers,
+    isNetplaySystem: isNetplaySystem,
+    makeClientId: makeClientId,
     AdaptiveDelayController: AdaptiveDelayController,
+    AUTO_DELAY_WINDOW_MS: AUTO_DELAY_WINDOW_MS,
     qualityOf: qualityOf,
     overlayModel: overlayModel,
     topGearLine: topGearLine,
@@ -2884,6 +3338,7 @@
     normalizeRoomTransport: normalizeRoomTransport,
     transportLabel: transportLabel,
     roomTransportBadge: roomTransportBadge,
+    visibleRoomsForWeb: visibleRoomsForWeb,
     decodeHello: decodeHello,
     isHello: isHello,
     isSyncBytes: isSyncBytes,

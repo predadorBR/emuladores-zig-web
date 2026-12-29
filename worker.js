@@ -477,8 +477,12 @@ function npHandle(msg) {
       postRasterStatus(rasterWanted
         ? 'netplay: raster CPU (hash de fb), GPU não ligado' : '');
       npReply(msg.id, np ? { supported: np.supported(), gameHash: np.gameHashHex(),
+                             // Teto do jogo/placa (arcade 2P/4P):
+                             // sessão recusa sala acima dele.
+                             maxPlayers: np.maxPlayers ? np.maxPlayers() : null,
                              topGear: np.topGear ? np.topGear() : null }
-                         : { supported: false, gameHash: '', topGear: null });
+                         : { supported: false, gameHash: '', maxPlayers: null,
+                             topGear: null });
     } else if (msg.type === 'np-hello') {
       var hello = np.hello(msg.delay, !!msg.checkFramebuffer,
         msg.playerCount || 2);
@@ -496,7 +500,8 @@ function npHandle(msg) {
       appliedRasterKind = 0;
       rasterKind = 0;
       var code = np.begin(msg.player, msg.delay, false,
-        !!msg.checkFramebuffer, msg.playerCount || 2);
+        !!msg.checkFramebuffer, msg.playerCount || 2,
+        msg.cameraIndex == null ? -1 : msg.cameraIndex);
       npPlaying = code === 0;
       if (!npPlaying) applyRasterWanted(); // begin recusado: volta o F9
       postRasterStatus(npPlaying
@@ -506,6 +511,16 @@ function npHandle(msg) {
       netplayDisconnect();
     } else if (msg.type === 'np-delay') {
       if (np && npPlaying) np.requestManualDelay(msg.frames);
+    } else if (msg.type === 'np-session') {
+      // Controle de sessão 8P do host (drop/pausa/resume).
+      if (np && npPlaying) {
+        if (msg.kind === 'drop-player' && np.dropPlayer)
+          np.dropPlayer(msg.player | 0, msg.frame | 0);
+        else if (msg.kind === 'host-pause' && np.hostPause)
+          np.hostPause(msg.frame | 0);
+        else if (msg.kind === 'host-resume' && np.hostResume)
+          np.hostResume();
+      }
     } else if (msg.type === 'np-in') {
       if (np && npPlaying) {
         var bytes = new Uint8Array(msg.bytes);
@@ -518,7 +533,8 @@ function npHandle(msg) {
               message: st && st.text ? st.text : 'sincronização falhou' });
           }
         } else {
-          var rc = np.receive(bytes);
+          var rc = np.receiveFrom ? np.receiveFrom(msg.from || 0, bytes)
+            : np.receive(bytes);
           if (rc !== 0) post('np-error', { code: rc });
         }
       }
@@ -1216,6 +1232,11 @@ self.onmessage = async function (ev) {
       post('opened', { kind: core.kind, system: system,
         rasterWanted: rasterWanted, rasterApplied: rasterApplied,
         rasterReason: rasterReason,
+        // Teto de jogadores do JOGO/placa (arcade: TMNT2/knights
+        // fecham abaixo do teto do sistema); null = sem netplay.
+        netplayMaxPlayers: (core.netplay && core.netplay.supported &&
+            core.netplay.supported() && core.netplay.maxPlayers)
+          ? core.netplay.maxPlayers() : null,
         saveInfo: core.saveInfo ? core.saveInfo() : null });
       startLoop();
     } else if (msg.type === 'gpu-raster') {

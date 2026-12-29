@@ -67,7 +67,7 @@
   <button id="btn-full" type="button" title="F11 — tela cheia">F11 · Tela cheia</button>
   <button id="btn-pause" type="button" title="Pausar/retomar a emulação">⏸ Pausar</button>
   <button id="btn-touch" type="button" title="Mostrar/ocultar controles de toque">🎮 Toque</button>
-  <button id="btn-netplay" type="button" title="Netplay P2P: com jogo SNES/NES aberto, cria a sala dele (aparece na aba Netplay); sem jogo, abre a lista de salas p/ entrar e receber o jogo temporário (até 50 MB)">🌐 Netplay</button>
+  <button id="btn-netplay" type="button" title="Netplay P2P: com jogo SNES/NES/arcade aberto, cria a sala dele (aparece na aba Netplay); sem jogo, abre a lista de salas p/ entrar e receber o jogo temporário (até 50 MB)">🌐 Netplay</button>
   <button id="btn-help" type="button" title="Ajuda, controles e BIOS">? Ajuda/BIOS</button>
   <button id="btn-diag" type="button" title="Diagnóstico do aparelho: capacidades (TV webOS/Chromium, wasm, worker, apresentação, áudio), plano de fallback e log de etapas — copiar/baixar p/ mandar">🩺 Diagnóstico</button>
 </header>
@@ -210,12 +210,16 @@
 <aside id="panel" hidden>
   <button id="btn-panel-close" type="button" aria-label="Fechar">✕</button>
 
-  <h2 id="netplay-title">Netplay P2P (SNES/NES)</h2>
+  <h2 id="netplay-title">Netplay P2P (SNES/NES + arcades)</h2>
   <p class="hint">
-    De 2 a 4 jogadores, SNES ou NES (sala nasce com o tamanho
-    escolhido abaixo e o jogo só começa com ela cheia; 3-4P de
-    verdade é no SNES, via multitap — o NES ainda não tem Four
-    Score no core, então lá os pads extras não leem). O host
+    SNES/NES de 2 a 8 jogadores; arcades Konami (TMNT) e Capcom
+    CPS1 até 4; Neo Geo, Galaga e UMK3 são 2 jogadores (sala nasce
+    com o tamanho escolhido abaixo, dentro do teto do jogo aberto,
+    e o jogo só começa com ela cheia; no SNES o multitap lê 3–5
+    pads e o segundo multitap 6–8; no NES o Four Score lê 3–4 e a
+    extensão 8P lê 5–8 nos bits 2/3). No Neo Geo cada jogador usa
+    a <strong>sua própria BIOS</strong> (apontada uma vez ou do servidor de
+    jogos) — BIOS nunca vem do host nem pela sala. O host
     anuncia o jogo (metadados + SHA-256): <strong>um guest por
     vez</strong> sem o jogo (ou com hash diferente) recebe ele
     <strong>temporário P2P até 50 MB</strong>, em canal separado dos inputs,
@@ -253,23 +257,69 @@
         <option value="2" selected>2 jogadores</option>
         <option value="3">3 jogadores</option>
         <option value="4">4 jogadores</option>
+        <option value="5">5 jogadores</option>
+        <option value="6">6 jogadores</option>
+        <option value="7">7 jogadores</option>
+        <option value="8">8 jogadores</option>
       </select>
     </label>
     <label>Transporte da sala (ao criar)
-      <select id="netplay-transport"
-        title="Web: só WebRTC — o navegador não tem UDP puro; sala UDP puro só é criada/entrar pelo app nativo">
-        <option value="webrtc" selected>WebRTC (único no navegador)</option>
-        <option value="udp" disabled>UDP puro — indisponível no navegador (só app nativo)</option>
+      <span class="netplay-transport-row">
+        <select id="netplay-transport" disabled
+          title="Web: só WebRTC — o navegador não tem UDP puro; sala UDP puro é invisível aqui e só o app nativo cria/vê/entra">
+          <option value="webrtc" selected>WebRTC (único no navegador)</option>
+        </select>
+        <button id="btn-netplay-disconnect" type="button" hidden
+          title="Sair da sala atual — quem está em sala não cria nem entra em outra sem desconectar antes">Desconectar</button>
+      </span>
+    </label>
+    <label>Câmera Top Gear 20 pilotos (neste peer)
+      <select id="netplay-camera-index"
+        title="Junção A+B: piloto 0..19 que este peer assiste; fora dos inputs/hash, cada peer escolhe o seu">
+        <option value="-1" selected>Automática (slot do jogador)</option>
+        <option value="0">Piloto index 0</option>
+        <option value="1">Piloto index 1</option>
+        <option value="2">Piloto index 2</option>
+        <option value="3">Piloto index 3</option>
+        <option value="4">Piloto index 4</option>
+        <option value="5">Piloto index 5</option>
+        <option value="6">Piloto index 6</option>
+        <option value="7">Piloto index 7</option>
+        <option value="8">Piloto index 8</option>
+        <option value="9">Piloto index 9</option>
+        <option value="10">Piloto index 10</option>
+        <option value="11">Piloto index 11</option>
+        <option value="12">Piloto index 12</option>
+        <option value="13">Piloto index 13</option>
+        <option value="14">Piloto index 14</option>
+        <option value="15">Piloto index 15</option>
+        <option value="16">Piloto index 16</option>
+        <option value="17">Piloto index 17</option>
+        <option value="18">Piloto index 18</option>
+        <option value="19">Piloto index 19</option>
       </select>
     </label>
-    <label>Delay de input
-      <select id="netplay-delay-mode">
-        <option value="auto" selected>Automático (pelo RTT medido)</option>
-        <option value="manual">Manual</option>
-      </select>
-    </label>
-    <label>Delay manual (quadros)
-      <input id="netplay-delay" type="number" min="1" max="8" step="1" value="2">
+    <label>Delay de input (ao criar; host ajusta na sala)
+      <span class="netplay-delay-row">
+        <select id="netplay-delay" disabled
+          title="Delay manual em frames (1 a 8), editável pelo host; com Auto ligado ele fica desabilitado">
+          <option value="1">1 frame</option>
+          <option value="2" selected>2 frames</option>
+          <option value="3">3 frames</option>
+          <option value="4">4 frames</option>
+          <option value="5">5 frames</option>
+          <option value="6">6 frames</option>
+          <option value="7">7 frames</option>
+          <option value="8">8 frames</option>
+        </select>
+        <label class="netplay-auto-label"
+          title="Auto: delay pela média de 1 minuto da conexão, fixado entre recálculos (não muda por frame nem por segundo)">
+          <input id="netplay-delay-auto" type="checkbox" checked> Auto
+        </label>
+      </span>
+      <span class="hint">Auto = média de 1 min, fixado entre recálculos;
+        desmarque p/ escolher o manual (1–8 frames). Host escolhe ao
+        criar e ajustar na sala p/ todos; guest só vê o vigente.</span>
     </label>
     <label>Seu nome na sala
       <input id="netplay-name" type="text" maxlength="40" placeholder="ex.: Abner" autocomplete="off">
@@ -282,9 +332,10 @@
   <p class="netplay-actions">
     <button id="btn-netplay-create" type="button">🌐 Criar sala do jogo atual</button>
     <button id="btn-netplay-connect" type="button">Entrar pelo código</button>
-    <button id="btn-netplay-disconnect" type="button" disabled>Desconectar</button>
+    <button id="btn-netplay-pause" type="button"
+      title="Só o host: pausa a sessão p/ todos no mesmo quadro; clique de novo p/ retomar">⏸ Pausar (host)</button>
   </p>
-  <p class="hint" id="netplay-status">netplay desligado — abra um jogo SNES/NES p/ criar sala, ou entre sem jogo numa sala da aba Netplay.</p>
+  <p class="hint" id="netplay-status">netplay desligado — abra um jogo SNES/NES/arcade p/ criar sala, ou entre sem jogo numa sala da aba Netplay.</p>
   <div class="netplay-transfer" hidden>
     <progress max="100" value="0"></progress>
     <span class="nt-text"></span>

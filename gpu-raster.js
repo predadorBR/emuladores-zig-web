@@ -3251,6 +3251,8 @@ struct Cfg {
   craOffset: u32, nameMask: u32, charMask: u32,
   mapRegs: vec4<u32>, scrollX: i32, scrollY: i32,
   zoomX: u32, zoomY: u32, wrapX: u32, wrapY: u32,
+  sfPrMode: u32, sfCcMode: u32, sfCode: u32,
+  pnPr: bool, pnCc: bool,
 };
 fn loadCfg(base: u32, idx: u32) -> Cfg {
   let o = base + 16u + idx * 8u;
@@ -3283,8 +3285,13 @@ fn loadCfg(base: u32, idx: u32) -> Cfg {
   c.scrollY = bitcast<i32>(lines[o + 4u]);
   c.zoomX = lines[o + 5u];
   c.zoomY = lines[o + 6u];
-  c.wrapX = lines[o + 7u] & 0xFFFFu;
+  c.wrapX = lines[o + 7u] & 0x7FFu;
   c.wrapY = lines[o + 7u] >> 16u;
+  c.sfPrMode = w0 >> 30u;
+  c.sfCcMode = (w1 >> 29u) & 3u;
+  c.pnPr = (w1 & 0x80000000u) != 0u;
+  c.sfCode = w2 >> 24u;
+  c.pnCc = (lines[o + 7u] & 0x8000u) != 0u;
   return c;
 }
 fn pageTiles(c: Cfg) -> u32 { return select(64u, 32u, c.char16); }
@@ -3324,8 +3331,34 @@ fn rgb888to555(r: u32, g: u32, b: u32) -> u32 {
   return 0x8000u | ((r >> 3u) << 10u) | ((g >> 3u) << 5u) | (b >> 3u);
 }
 
+fn priorityMax(c: Cfg) -> u32 {
+  if (c.sfPrMode == 0u) { return c.priority; }
+  return c.priority | 1u;
+}
+/* Funções especiais SFPRMD/SFCCMD (manual 11.2/12.2),
+   espelho do effPixel do vdp2.zig. */
+fn effPixel(c: Cfg, color: u32, pr: bool, cc: bool,
+            code: u32) -> Pixel {
+  var priority = c.priority;
+  if (c.sfPrMode == 1u) {
+    priority = (priority & ~1u) | select(0u, 1u, pr);
+  } else if (c.sfPrMode == 2u) {
+    let hit = pr && ((c.sfCode >> (code & 0xFu)) & 1u) != 0u;
+    priority = (priority & ~1u) | select(0u, 1u, hit);
+  }
+  var ccEnable = c.ccEnable;
+  if (c.sfCcMode == 1u) { ccEnable = ccEnable && cc; }
+  else if (c.sfCcMode == 2u) {
+    ccEnable = ccEnable && cc &&
+      ((c.sfCode >> (code & 0xFu)) & 1u) != 0u;
+  } else if (c.sfCcMode == 3u) {
+    ccEnable = ccEnable && (color & 0x8000u) != 0u;
+  }
+  return Pixel(color, priority, 0u, true, c.ccRatio, ccEnable);
+}
+
 fn sampleChar(c: Cfg, charNum: u32, palette: u32,
-              inX: u32, inY: u32) -> Pixel {
+              inX: u32, inY: u32, pr: bool, cc: bool) -> Pixel {
   let subCell = (inY >> 3u) * 2u + (inX >> 3u);
   let cellX = inX & 7u;
   let cellY = inY & 7u;
@@ -3339,6 +3372,7 @@ fn sampleChar(c: Cfg, charNum: u32, palette: u32,
   let pixelOff = cellY * 8u + cellX;
   let cra = c.craOffset << 8u;
   var color = 0u;
+  var dotCode = 0u;
   if (c.depth == 4u) {
     let entry = vram32(charBase + pixelOff * 4u);
     if (!c.transparent && (entry & 0x80000000u) == 0u) {
@@ -3355,19 +3389,22 @@ fn sampleChar(c: Cfg, charNum: u32, palette: u32,
   } else if (c.depth == 2u) {
     let code = vram16(charBase + pixelOff * 2u) & 0x7FFu;
     if (!c.transparent && code == 0u) { return noPixel(); }
+    dotCode = code;
     color = paletteColor(cra + code);
   } else if (c.depth == 1u) {
     let code = vram8(charBase + pixelOff);
     if (!c.transparent && code == 0u) { return noPixel(); }
+    dotCode = code;
     color = paletteColor(cra | ((palette & 0x70u) << 4u) | code);
   } else {
     let packed = vram8(charBase + cellY * 4u + (cellX >> 1u));
     var code = packed & 0xFu;
     if ((cellX & 1u) == 0u) { code = packed >> 4u; }
     if (!c.transparent && code == 0u) { return noPixel(); }
+    dotCode = code;
     color = paletteColor(cra | (palette << 4u) | code);
   }
-  return Pixel(color, c.priority, 0u, true, c.ccRatio, c.ccEnable);
+  return effPixel(c, color, pr, cc, dotCode);
 }
 
 fn sampleBitmap(c: Cfg, px: i32, py: i32, bw: i32) -> Pixel {
@@ -3377,6 +3414,7 @@ fn sampleBitmap(c: Cfg, px: i32, py: i32, bw: i32) -> Pixel {
   if (c.isRbg) { craPal = 0u; }
   let cra = (c.craOffset + craPal) << 8u;
   var color = 0u;
+  var dotCode = 0u;
   if (c.depth == 4u) {
     let entry = vram32(base + pixelIndex * 4u);
     if (!c.transparent && (entry & 0x80000000u) == 0u) {
@@ -3393,6 +3431,7 @@ fn sampleBitmap(c: Cfg, px: i32, py: i32, bw: i32) -> Pixel {
   } else if (c.depth == 1u) {
     let code = vram8(base + pixelIndex);
     if (!c.transparent && code == 0u) { return noPixel(); }
+    dotCode = code;
     color = paletteColor(cra | code);
   } else {
     if (c.depth == 2u && !c.isRbg) { return noPixel(); }
@@ -3400,22 +3439,26 @@ fn sampleBitmap(c: Cfg, px: i32, py: i32, bw: i32) -> Pixel {
     var code = packed & 0xFu;
     if ((pixelIndex & 1u) == 0u) { code = packed >> 4u; }
     if (!c.transparent && code == 0u) { return noPixel(); }
+    dotCode = code;
     color = paletteColor(cra | code);
   }
-  return Pixel(color, c.priority, 0u, true, c.ccRatio, c.ccEnable);
+  return effPixel(c, color, c.pnPr, c.pnCc, dotCode);
 }
 
 struct Pattern {
   charNum: u32, palette: u32, flipH: bool, flipV: bool,
+  pr: bool, cc: bool,
 };
 fn decodePattern(c: Cfg, patternAddr: u32) -> Pattern {
-  var p = Pattern(0u, 0u, false, false);
+  var p = Pattern(0u, 0u, false, false, c.pnPr, c.pnCc);
   if (!c.pn1) {
     let data = vram32(patternAddr);
     p.charNum = data & 0x7FFFu;
     p.palette = (data >> 16u) & 0x7Fu;
     p.flipH = (data & 0x40000000u) != 0u;
     p.flipV = (data & 0x80000000u) != 0u;
+    p.pr = (data & 0x20000000u) != 0u;
+    p.cc = (data & 0x10000000u) != 0u;
   } else {
     let w = vram16(patternAddr);
     let spcn = c.pnCharSupp;
@@ -3503,7 +3546,7 @@ fn sampleBgAt(c: Cfg, pxIn: i32, pyIn: i32) -> Pixel {
   let pat = decodePattern(c, patternAddr);
   if (pat.flipH) { inX = cellMask - inX; }
   if (pat.flipV) { inY = cellMask - inY; }
-  return sampleChar(c, pat.charNum, pat.palette, inX, inY);
+  return sampleChar(c, pat.charNum, pat.palette, inX, inY, pat.pr, pat.cc);
 }
 
 fn sampleBg(c: Cfg, x: u32, y: u32) -> Pixel {
@@ -3684,12 +3727,9 @@ fn sampleRbgTile(base: u32, param: u32, c: Cfg,
   let pat = decodePattern(c, patternAddr);
   if (pat.flipH) { inX = cellPixels - 1u - inX; }
   if (pat.flipV) { inY = cellPixels - 1u - inY; }
-  var pix = sampleChar(c, pat.charNum, pat.palette, inX, inY);
+  var pix = sampleChar(c, pat.charNum, pat.palette, inX, inY, pat.pr, pat.cc);
   if (!pix.valid) { return pix; }
-  pix.priority = c.priority;
   pix.layer = 4u;
-  pix.ccRatio = c.ccRatio;
-  pix.ccEnable = c.ccEnable;
   return pix;
 }
 
@@ -3833,9 +3873,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = (orderBits >> (oi * 2u)) & 3u;
     let c = loadCfg(base, i);
     if (best.layer != 6u && !best.ccEnable &&
-        c.priority < best.priority) { break; }
+        priorityMax(c) < best.priority) { break; }
     if (best.layer != 6u && best.ccEnable && second.valid &&
-        c.priority < second.priority) { break; }
+        priorityMax(c) < second.priority) { break; }
     let winBits = (lines[base + 3u] >> (i * 8u)) & 0xFFu;
     if ((winBits & 0x0Au) != 0u &&
         !windowAllows(winBits, w0, w1, x, y)) { continue; }
@@ -3856,8 +3896,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let rbgCfg = loadCfg(base, 4u);
   let rbgWinBits = lines[base + 4u] & 0xFFu;
   if (rbgCfg.enabled && rbgCfg.priority != 0u &&
-      (rbgCfg.priority > best.priority ||
-       (best.ccEnable && rbgCfg.priority > second.priority)) &&
+      (priorityMax(rbgCfg) > best.priority ||
+       (best.ccEnable && priorityMax(rbgCfg) > second.priority)) &&
       windowAllows(rbgWinBits, w0, w1, x, y)) {
     var cand = sampleRotation(base, w0, w1, x);
     if (cand.valid) {

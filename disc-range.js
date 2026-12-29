@@ -7,11 +7,28 @@
  * Servidor que responde 200 (sem Range) é erro claro — nunca
  * download inteiro silencioso nem completo em segundo plano.
  *
- * Cache: intervalos exatos em memória (LRU por bytes) + OPFS
- * quando o navegador permite escrever (retomar ao reabrir);
- * iOS antigo sem createWritable fica só memória, declarado pela
- * casca. Contadores por leitor: requisições, respostas 206,
- * bytes transferidos (inclui o probe de 1 byte), hits de cache.
+ * Cache: intervalos exatos em memória (LRU por bytes, 64 MiB
+ * por leitor; 24 MiB se deviceMemory <= 2 GiB) + OPFS quando o
+ * navegador permite escrever (retomar ao reabrir); iOS antigo
+ * sem createWritable fica só memória, declarado pela casca.
+ *
+ * Prefetch sequencial (corrida/streaming tipo Sonic R): depois
+ * de 2 leituras de demanda contíguas, a main busca os próximos
+ * intervalos exatos em segundo plano — janela adaptativa de
+ * 4 a 16 blocos (cresce com hits de prefetch, volta a 4 e
+ * cancela a fila num seek), no máximo 3 fetches de prefetch
+ * simultâneos por leitor, dedupe/coalescing com a demanda e
+ * gravação OPFS serializada. Nunca baixa o arquivo inteiro:
+ * o adiantamento é só a janela à frente da leitura corrente,
+ * e trocar de jogo/cancelar aborta fila e fetches em voo.
+ * O worker só bloqueia no miss inevitável; a espera é medida
+ * separada (espera-disco média/pior por período + hits de
+ * prefetch) p/ overlay/log, sem frame skip.
+ *
+ * Contadores por leitor: requisições, respostas 206, bytes
+ * transferidos (inclui probe de 1 byte e prefetch, com os
+ * bytes de prefetch também separados), hits de cache/prefetch,
+ * coalescing e espera-disco.
  *
  * Lógica pura + fetch injetável: navegador (global DiscRange,
  * script clássico antes do app.js) e Node (module.exports)
@@ -21,7 +38,21 @@
   'use strict';
 
   var DISC_SYSTEMS = { psp: true, ps1: true, saturn: true, ps2: true, gamecube: true };
-  var DEFAULT_MEMORY_CACHE_BYTES = 16 * 1024 * 1024;
+  /* 64 MiB/leitor: janela de prefetch (até 16 x 256 KiB =
+     4 MiB) + revisitas (loop de música/fase) sem despejar o
+     que o core (cache próprio de 16 MiB) vai repedir. Aparelho
+     fraco declarado (deviceMemory <= 2 GiB): 24 MiB. */
+  var DEFAULT_MEMORY_CACHE_BYTES = 64 * 1024 * 1024;
+  var LOW_MEMORY_CACHE_BYTES = 24 * 1024 * 1024;
+  /* Prefetch: unidade = tamanho da leitura de demanda (o core
+     pede blocos exatos de 256 KiB; CSO pede o bloco comprimido
+     exato) — intervalo idêntico ao que o core vai pedir, p/ o
+     cache de intervalos exatos acertar. Leitura menor que
+     16 KiB (setor/probe/classificação) não dispara prefetch. */
+  var PREFETCH_MIN_UNIT = 16 * 1024;
+  var PREFETCH_WINDOW_MIN = 4;   // blocos à frente ao confirmar sequência
+  var PREFETCH_WINDOW_MAX = 16;  // teto: 16 x 256 KiB = 4 MiB adiantados
+  var PREFETCH_CONCURRENCY = 3;  // fetches de prefetch simultâneos/leitor
 
   function isDiscSystem(system) {
     return Object.prototype.hasOwnProperty.call(DISC_SYSTEMS, system);
@@ -183,7 +214,10 @@
 
   /* Leitor de um arquivo (jogo ou track) por Range.
      opts: fetchFn, expectedSize (catálogo; 0 = não confere),
-     cache (OPFS ou null), memoryCacheBytes, onProgress(stats). */
+     cache (OPFS ou null), memoryCacheBytes, onProgress(stats),
+     prefetch (false desliga o adiantamento; p/ teste/comparar),
+     prefetchWindowMax, prefetchConcurrency, nowFn (relógio ms,
+     injetável p/ teste do medidor de espera). */
   function RangeReader(url, opts) {
     opts = opts || {};
     this.url = url;
@@ -207,13 +241,45 @@
     this.expectedSize = opts.expectedSize || 0;
     this.cache = opts.cache || null;
     this.memoryCap = opts.memoryCacheBytes ||
-      DEFAULT_MEMORY_CACHE_BYTES;
+      ((typeof navigator !== 'undefined' &&
+        navigator.deviceMemory && navigator.deviceMemory <= 2)
+        ? LOW_MEMORY_CACHE_BYTES : DEFAULT_MEMORY_CACHE_BYTES);
     this.onProgress = opts.onProgress || null;
+    this.nowFn = typeof opts.nowFn === 'function'
+      ? opts.nowFn
+      : (typeof performance !== 'undefined' && performance.now
+        ? function () { return performance.now(); }
+        : function () { return Date.now(); });
+    this.prefetchEnabled = opts.prefetch !== false;
+    this.prefetchWindowMax = Math.max(1,
+      opts.prefetchWindowMax || PREFETCH_WINDOW_MAX);
+    this.prefetchConcurrency = Math.max(1,
+      opts.prefetchConcurrency || PREFETCH_CONCURRENCY);
     this.total = 0;
     this.cancelled = false;
-    this.controller = null;
+    /* AbortControllers em voo por chave (demanda e prefetch):
+       cancelar/seek aborta os certos, não só o último criado. */
+    this.controllers = new Map(); // key -> {controller, prefetch}
     this.memory = new Map(); // "offset_len" -> Uint8Array (LRU)
     this.memoryBytes = 0;
+    /* Prefetch: intervalos em voo/fila (dedupe), chaves já
+       adiantadas e ainda não pedidas (hit x desperdício) e o
+       detector de sequência da demanda. */
+    this.inflight = new Map(); // key -> {promise, prefetch}
+    this.prefetchQueue = [];   // [{offset, len, key}]
+    this.prefetchQueued = new Set();
+    this.prefetchInFlight = 0;
+    this.prefetchedUnused = new Set();
+    this.seqStreak = 0;        // demandas contíguas seguidas
+    this.seqEnd = -1;          // fim da última demanda
+    this.seqUnit = 0;          // tamanho da última demanda
+    this.prefetchWindow = PREFETCH_WINDOW_MIN;
+    this.prefetchHitsSinceGrow = 0;
+    /* Geração do prefetch: seek/cancelar incrementa e cargas
+       agendadas mas ainda não iniciadas (esperando OPFS) não
+       lançam fetch da posição velha. */
+    this.prefetchGeneration = 0;
+    this._opfsChain = Promise.resolve();
     this.stats = {
       requests: 0,
       range206: 0,
@@ -221,7 +287,29 @@
       cacheHits: 0,
       cacheMisses: 0,
       errors: 0,
-      total: 0
+      total: 0,
+      /* Prefetch: pedidos lançados, bytes adiantados (já estão
+         em bytesTransferred), hits (demanda achou adiantado,
+         pronto ou em voo), desperdício (despejado sem uso),
+         cancelados por seek/troca e erros engolidos. */
+      prefetchRequests: 0,
+      prefetchBytes: 0,
+      prefetchHits: 0,
+      prefetchWasted: 0,
+      prefetchWastedBytes: 0,
+      prefetchCancelled: 0,
+      prefetchErrors: 0,
+      coalesced: 0, // demanda que entrou num pedido já em voo
+      /* Espera-disco: tempo que a demanda (worker bloqueado)
+         esperou por leitura — acumulado e por período (o
+         período zera em takeWaitPeriod p/ overlay/log). */
+      waitReads: 0,
+      waitTotalMs: 0,
+      waitMaxMs: 0,
+      waitPeriodReads: 0,
+      waitPeriodTotalMs: 0,
+      waitPeriodMaxMs: 0,
+      waitPeriodPrefetchHits: 0
     };
   }
 
@@ -232,14 +320,42 @@
     }
   };
 
+  /* Trocar de jogo/cancelar: fila de prefetch cai e todo fetch
+     em voo (demanda + prefetch) aborta — nada continua
+     baixando do jogo anterior em segundo plano. */
   RangeReader.prototype.cancel = function () {
     this.cancelled = true;
-    if (this.controller) {
-      try { this.controller.abort(); } catch (e) { /* já fechou */ }
-    }
+    this.prefetchGeneration++;
+    this.stats.prefetchCancelled += this.prefetchQueue.length;
+    this.prefetchQueue = [];
+    this.prefetchQueued.clear();
+    this.controllers.forEach(function (entry) {
+      try { entry.controller.abort(); } catch (e) { /* já fechou */ }
+    });
+    this.controllers.clear();
   };
 
-  RangeReader.prototype._fetchRange = function (offset, len) {
+  /* Seek quebrou a sequência: o adiantado p/ a posição velha
+     não serve mais — fila cai e prefetch em voo aborta p/
+     liberar banda p/ a demanda nova (demanda em voo fica). */
+  RangeReader.prototype._cancelPrefetch = function () {
+    this.prefetchGeneration++;
+    this.stats.prefetchCancelled += this.prefetchQueue.length;
+    this.prefetchQueue = [];
+    this.prefetchQueued.clear();
+    var self = this;
+    this.controllers.forEach(function (entry, key) {
+      if (!entry.prefetch) return;
+      /* Demanda entrou neste prefetch (coalescing): ele virou
+         leitura do worker e não pode ser abortado pelo seek. */
+      var load = self.inflight.get(key);
+      if (load && load.demanded) return;
+      self.stats.prefetchCancelled++;
+      try { entry.controller.abort(); } catch (e) { /* já fechou */ }
+    });
+  };
+
+  RangeReader.prototype._fetchRange = function (offset, len, meta) {
     var self = this;
     if (self.cancelled) {
       var err = new Error('leitura sob demanda cancelada');
@@ -249,26 +365,48 @@
     if (!self.fetchFn)
       return Promise.reject(new Error('fetch indisponível'));
     var end = offset + len - 1;
-    self.controller = typeof AbortController !== 'undefined'
+    var key = meta && meta.key ? meta.key : offset + '_' + len;
+    var controller = typeof AbortController !== 'undefined'
       ? new AbortController() : null;
+    if (controller) {
+      self.controllers.set(key, {
+        controller: controller,
+        prefetch: !!(meta && meta.prefetch)
+      });
+    }
     self.stats.requests++;
+    if (meta && meta.prefetch) self.stats.prefetchRequests++;
     var fetchOpts = {
       mode: 'cors',
       headers: { Range: 'bytes=' + offset + '-' + end }
     };
-    if (self.controller) fetchOpts.signal = self.controller.signal;
+    if (controller) fetchOpts.signal = controller.signal;
     /* Timeout por intervalo: Range pendurado (TV/rede) vira erro
        nomeado em vez de abertura infinita sem quadro. */
-    var timer = self.controller ? setTimeout(function () {
-      try { self.controller.abort(); } catch (e) { /* ok */ }
+    var timer = controller ? setTimeout(function () {
+      try { controller.abort(); } catch (e) { /* ok */ }
     }, 30000) : 0;
+    function done() {
+      if (timer) clearTimeout(timer);
+      if (controller &&
+          self.controllers.get(key) &&
+          self.controllers.get(key).controller === controller)
+        self.controllers.delete(key);
+    }
     /* Promise.resolve().then: fetchFn que lança síncrono (ex.:
        Illegal invocation) vira rejeição tratada, não exceção
        solta fora do fluxo de erro da casca. */
     return Promise.resolve().then(function () {
+      /* Abortado antes de lançar (seek/cancelar entre agendar
+         e buscar): nem chama o fetch. */
+      if (controller && controller.signal &&
+          controller.signal.aborted) {
+        var aerr = new Error('aborted');
+        aerr.name = 'AbortError';
+        throw aerr;
+      }
       return self.fetchFn(self.url, fetchOpts);
     }).then(function (resp) {
-      if (timer) clearTimeout(timer);
       if (!resp || typeof resp.status !== 'number' ||
           typeof resp.arrayBuffer !== 'function') {
         self.stats.errors++;
@@ -319,11 +457,22 @@
             ' bytes, esperado ' + len + ' (' + self.url + ')');
         }
         self.stats.bytesTransferred += bytes.length;
+        if (meta && meta.prefetch)
+          self.stats.prefetchBytes += bytes.length;
+        done();
         self._progress();
         return bytes;
       });
     }).catch(function (e) {
-      if (timer) clearTimeout(timer);
+      done();
+      if (e && e.name === 'AbortError' && meta && meta.prefetch &&
+          !self.cancelled) {
+        /* Seek abortou o prefetch (ou timeout dele): não é
+           erro da demanda nem timeout da leitura do worker. */
+        var perr = new Error('prefetch cancelado');
+        perr.code = 'prefetch-cancelled';
+        throw perr;
+      }
       if (e && e.name === 'AbortError' && !self.cancelled) {
         self.stats.errors++;
         throw new Error('Range ' + offset + '-' + end + ' de ' +
@@ -367,7 +516,7 @@
     return bytes;
   };
 
-  RangeReader.prototype._memoryPut = function (key, bytes) {
+  RangeReader.prototype._memoryPut = function (key, bytes, prefetched) {
     if (bytes.length > this.memoryCap) return;
     var old = this.memory.get(key);
     if (old) {
@@ -376,16 +525,228 @@
     }
     this.memory.set(key, bytes);
     this.memoryBytes += bytes.length;
+    if (prefetched) this.prefetchedUnused.add(key);
     while (this.memoryBytes > this.memoryCap && this.memory.size) {
       var firstKey = this.memory.keys().next().value;
-      this.memoryBytes -= this.memory.get(firstKey).length;
+      var evicted = this.memory.get(firstKey);
+      this.memoryBytes -= evicted.length;
       this.memory.delete(firstKey);
+      if (this.prefetchedUnused.delete(firstKey)) {
+        /* Adiantado despejado sem a demanda pedir: desperdício
+           declarado (janela grande demais p/ o padrão real). */
+        this.stats.prefetchWasted++;
+        this.stats.prefetchWastedBytes += evicted.length;
+      }
     }
   };
 
-  /* Intervalo exato [offset, offset+len): memória -> OPFS ->
-     Range. É o que o core pede (bloco de 256 KiB, bloco
-     comprimido do CSO, seção do PBP...). */
+  /* OPFS grava demanda E prefetch (só bytes 206 conferidos,
+     como antes), serializado numa fila por leitor: rajada de
+     prefetch não vira N createWritable simultâneos brigando
+     por quota/disco. Cache é bônus: erro não quebra a leitura. */
+  RangeReader.prototype._opfsPut = function (offset, bytes) {
+    if (!this.cache) return;
+    var self = this;
+    this._opfsChain = this._opfsChain.then(function () {
+      if (self.cancelled) return null;
+      return self.cache.put(self.url, offset, bytes);
+    }).catch(function () { /* cache é bônus, não erro */ });
+  };
+
+  /* Carrega um intervalo (OPFS -> Range) com dedupe: demanda
+     e prefetch do mesmo intervalo compartilham UM pedido.
+     Retorna {promise, joined, wasPrefetch}. */
+  RangeReader.prototype._load = function (offset, len, prefetch) {
+    var self = this;
+    var key = offset + '_' + len;
+    var existing = self.inflight.get(key);
+    if (existing) {
+      return {
+        promise: existing.promise,
+        joined: true,
+        wasPrefetch: existing.prefetch
+      };
+    }
+    var entry = { promise: null, prefetch: prefetch, demanded: false };
+    var generation = self.prefetchGeneration;
+    var fromCache = self.cache
+      ? self.cache.get(self.url, offset, len)
+      : Promise.resolve(null);
+    var promise = fromCache.then(function (cached) {
+      if (cached && cached.length === len) {
+        if (!prefetch) self.stats.cacheHits++;
+        self._memoryPut(key, cached, prefetch);
+        self._progress();
+        return cached;
+      }
+      if (self.cancelled) {
+        var cerr = new Error('leitura sob demanda cancelada');
+        cerr.code = 'cancelled';
+        throw cerr;
+      }
+      if (prefetch && !entry.demanded &&
+          generation !== self.prefetchGeneration) {
+        var perr = new Error('prefetch cancelado');
+        perr.code = 'prefetch-cancelled';
+        throw perr;
+      }
+      if (!prefetch) self.stats.cacheMisses++;
+      return self._fetchRange(offset, len,
+        { key: key, prefetch: prefetch }).then(function (bytes) {
+        self._memoryPut(key, bytes, prefetch);
+        self._opfsPut(offset, bytes);
+        return bytes;
+      });
+    });
+    entry.promise = promise;
+    self.inflight.set(key, entry);
+    function settle() {
+      var cur = self.inflight.get(key);
+      if (cur && cur.promise === promise) self.inflight.delete(key);
+    }
+    promise.then(settle, settle);
+    return { promise: promise, joined: false, wasPrefetch: prefetch };
+  };
+
+  /* Detector sequencial + janela adaptativa. Só demanda conta
+     (prefetch não se autoalimenta). Contígua = começa onde a
+     anterior terminou, mesmo tamanho de bloco; qualquer outra
+     leitura grande é seek: zera a sequência, janela volta ao
+     mínimo e o adiantado da posição velha é cancelado.
+     Leitura pequena (probe/setor/classificação) é neutra. */
+  RangeReader.prototype._noteDemand = function (offset, len) {
+    if (!this.prefetchEnabled || len < PREFETCH_MIN_UNIT) return;
+    /* Contígua = começa onde a anterior terminou. O tamanho
+       pode variar (bloco comprimido do CSO); bloco de disco é
+       fixo em 256 KiB. */
+    if (offset === this.seqEnd) {
+      this.seqStreak++;
+    } else if (this.seqEnd >= 0) {
+      this._cancelPrefetch();
+      this.prefetchWindow = PREFETCH_WINDOW_MIN;
+      this.prefetchHitsSinceGrow = 0;
+      this.seqStreak = 0;
+    }
+    this.seqEnd = offset + len;
+    this.seqUnit = len;
+  };
+
+  RangeReader.prototype._notePrefetchHit = function () {
+    this.stats.prefetchHits++;
+    this.stats.waitPeriodPrefetchHits++;
+    /* Janela cresce só com prova de uso: hits suficientes p/
+       encher a janela atual dobram o adiantamento (teto 16). */
+    this.prefetchHitsSinceGrow++;
+    if (this.prefetchHitsSinceGrow >= this.prefetchWindow &&
+        this.prefetchWindow < this.prefetchWindowMax) {
+      this.prefetchWindow = Math.min(this.prefetchWindowMax,
+        this.prefetchWindow * 2);
+      this.prefetchHitsSinceGrow = 0;
+    }
+  };
+
+  /* Agenda os próximos `prefetchWindow` blocos após a demanda
+     corrente, pulando o que já está em memória (ou coberto),
+     em voo ou na fila. Unidade = max(demanda, 256 KiB): bloco
+     de disco já é 256 KiB exato; bloco CSO menor/variável é
+     servido por cobertura do bloco adiantado. Chamado DEPOIS
+     que a demanda resolve: o prefetch nunca compete com o
+     miss que bloqueia o worker. */
+  RangeReader.prototype._schedulePrefetch = function (offset, len) {
+    if (!this.prefetchEnabled || this.cancelled) return;
+    if (len < PREFETCH_MIN_UNIT || this.seqStreak < 1) return;
+    if (!this.total) return; // sem tamanho conhecido, não adivinha
+    var unit = Math.max(len, 256 * 1024);
+    var base = offset + len;
+    for (var i = 0; i < this.prefetchWindow; i++) {
+      var next = base + i * unit;
+      if (next >= this.total) break;
+      var nextLen = Math.min(unit, this.total - next);
+      var key = next + '_' + nextLen;
+      if (this._memoryCover(next, nextLen) ||
+          this.inflight.has(key) || this.prefetchQueued.has(key))
+        continue;
+      this.prefetchQueue.push(
+        { offset: next, len: nextLen, key: key });
+      this.prefetchQueued.add(key);
+    }
+    /* Fila limitada: se a demanda corre mais que o prefetch,
+       o excesso mais distante cai (o próximo é o que importa)
+       em vez de inundar o servidor com pedidos velhos. */
+    var queueCap = Math.max(this.prefetchWindow,
+      this.prefetchConcurrency) * 2;
+    while (this.prefetchQueue.length > queueCap) {
+      var dropped = this.prefetchQueue.pop();
+      this.prefetchQueued.delete(dropped.key);
+      this.stats.prefetchCancelled++;
+    }
+    this._pumpPrefetch();
+  };
+
+  RangeReader.prototype._pumpPrefetch = function () {
+    var self = this;
+    while (!self.cancelled &&
+        self.prefetchInFlight < self.prefetchConcurrency &&
+        self.prefetchQueue.length) {
+      var item = self.prefetchQueue.shift();
+      self.prefetchQueued.delete(item.key);
+      if (self._memoryCover(item.offset, item.len) ||
+          self.inflight.has(item.key))
+        continue;
+      self.prefetchInFlight++;
+      var loaded = self._load(item.offset, item.len, true);
+      loaded.promise.then(function () {
+        self.prefetchInFlight--;
+        self._pumpPrefetch();
+      }, function (e) {
+        self.prefetchInFlight--;
+        /* Erro de prefetch é engolido de propósito: quem
+           declara é a demanda quando pedir o intervalo. */
+        if (!e || e.code !== 'prefetch-cancelled')
+          self.stats.prefetchErrors++;
+        self._pumpPrefetch();
+      });
+    }
+  };
+
+  RangeReader.prototype._noteWait = function (startedAt) {
+    var ms = Math.max(0, this.nowFn() - startedAt);
+    this.stats.waitReads++;
+    this.stats.waitTotalMs += ms;
+    if (ms > this.stats.waitMaxMs) this.stats.waitMaxMs = ms;
+    this.stats.waitPeriodReads++;
+    this.stats.waitPeriodTotalMs += ms;
+    if (ms > this.stats.waitPeriodMaxMs)
+      this.stats.waitPeriodMaxMs = ms;
+  };
+
+  /* Intervalo em memória que cobre [offset, offset+len) —
+     exato ou maior (prefetch de 256 KiB servindo blocos CSO
+     menores/variáveis). Varredura curta: teto de ~256 blocos. */
+  RangeReader.prototype._memoryCover = function (offset, len) {
+    var exact = this._memoryGet(offset + '_' + len);
+    if (exact) return { key: offset + '_' + len, bytes: exact };
+    var found = null;
+    this.memory.forEach(function (bytes, key) {
+      if (found) return;
+      var sep = key.indexOf('_');
+      var start = Number(key.slice(0, sep));
+      var size = Number(key.slice(sep + 1));
+      if (start <= offset && offset + len <= start + size)
+        found = {
+          key: key,
+          bytes: bytes.subarray(offset - start, offset - start + len)
+        };
+    });
+    if (found) this._memoryGet(found.key); // renova LRU do bloco
+    return found;
+  };
+
+  /* Intervalo exato [offset, offset+len): memória (exato ou
+     cobertura de prefetch) -> pedido em voo (coalescing) ->
+     OPFS -> Range. É o que o core pede (bloco de 256 KiB,
+     bloco comprimido do CSO, seção do PBP...). A espera total
+     da demanda é o espera-disco (worker bloqueado). */
   RangeReader.prototype.read = function (offset, len) {
     var self = this;
     if (self.cancelled) {
@@ -398,29 +759,48 @@
       return Promise.reject(new Error(
         'leitura fora do arquivo: ' + offset + '+' + len +
         ' > ' + self.total + ' (' + self.url + ')'));
-    var key = offset + '_' + len;
-    var hit = self._memoryGet(key);
-    if (hit) {
+    var startedAt = self.nowFn();
+    self._noteDemand(offset, len);
+    var cover = self._memoryCover(offset, len);
+    if (cover) {
       self.stats.cacheHits++;
+      if (self.prefetchedUnused.delete(cover.key))
+        self._notePrefetchHit();
+      self._noteWait(startedAt);
       self._progress();
-      return Promise.resolve(hit);
+      self._schedulePrefetch(offset, len);
+      return Promise.resolve(cover.bytes);
     }
-    var fromCache = self.cache
-      ? self.cache.get(self.url, offset, len)
-      : Promise.resolve(null);
-    return fromCache.then(function (cached) {
-      if (cached && cached.length === len) {
-        self.stats.cacheHits++;
-        self._memoryPut(key, cached);
-        self._progress();
-        return cached;
-      }
-      self.stats.cacheMisses++;
-      return self._fetchRange(offset, len).then(function (bytes) {
-        self._memoryPut(key, bytes);
-        if (self.cache) self.cache.put(self.url, offset, bytes);
-        return bytes;
-      });
+    /* Coalescing: demanda dentro de um intervalo já em voo
+       (prefetch ou outra demanda) espera o mesmo pedido em
+       vez de duplicar o Range no servidor. */
+    var joined = null;
+    self.inflight.forEach(function (entry, key) {
+      if (joined) return;
+      var sep = key.indexOf('_');
+      var start = Number(key.slice(0, sep));
+      var size = Number(key.slice(sep + 1));
+      if (start <= offset && offset + len <= start + size)
+        joined = { entry: entry, start: start };
+    });
+    var load = joined
+      ? { promise: joined.entry.promise, joined: true,
+          wasPrefetch: joined.entry.prefetch }
+      : self._load(offset, len, false);
+    if (load.joined) {
+      self.stats.coalesced++;
+      if (joined) joined.entry.demanded = true;
+      if (load.wasPrefetch) self._notePrefetchHit();
+    }
+    return load.promise.then(function (bytes) {
+      self._noteWait(startedAt);
+      self._schedulePrefetch(offset, len);
+      if (!joined) return bytes;
+      return bytes.subarray(offset - joined.start,
+        offset - joined.start + len);
+    }, function (e) {
+      self._noteWait(startedAt);
+      throw e;
     });
   };
 
@@ -428,18 +808,75 @@
   function sumStats(readers) {
     var out = {
       requests: 0, range206: 0, bytesTransferred: 0,
-      cacheHits: 0, cacheMisses: 0, errors: 0, total: 0
+      cacheHits: 0, cacheMisses: 0, errors: 0, total: 0,
+      prefetchRequests: 0, prefetchBytes: 0, prefetchHits: 0,
+      prefetchWasted: 0, prefetchWastedBytes: 0,
+      prefetchCancelled: 0, prefetchErrors: 0, coalesced: 0,
+      waitReads: 0, waitTotalMs: 0, waitMaxMs: 0
     };
     (readers || []).forEach(function (r) {
-      out.requests += r.stats.requests;
-      out.range206 += r.stats.range206;
-      out.bytesTransferred += r.stats.bytesTransferred;
-      out.cacheHits += r.stats.cacheHits;
-      out.cacheMisses += r.stats.cacheMisses;
-      out.errors += r.stats.errors;
-      out.total += r.total || r.stats.total || 0;
+      var s = r.stats;
+      out.requests += s.requests;
+      out.range206 += s.range206;
+      out.bytesTransferred += s.bytesTransferred;
+      out.cacheHits += s.cacheHits;
+      out.cacheMisses += s.cacheMisses;
+      out.errors += s.errors;
+      out.total += r.total || s.total || 0;
+      out.prefetchRequests += s.prefetchRequests || 0;
+      out.prefetchBytes += s.prefetchBytes || 0;
+      out.prefetchHits += s.prefetchHits || 0;
+      out.prefetchWasted += s.prefetchWasted || 0;
+      out.prefetchWastedBytes += s.prefetchWastedBytes || 0;
+      out.prefetchCancelled += s.prefetchCancelled || 0;
+      out.prefetchErrors += s.prefetchErrors || 0;
+      out.coalesced += s.coalesced || 0;
+      out.waitReads += s.waitReads || 0;
+      out.waitTotalMs += s.waitTotalMs || 0;
+      if ((s.waitMaxMs || 0) > out.waitMaxMs)
+        out.waitMaxMs = s.waitMaxMs;
     });
+    out.waitAvgMs = out.waitReads
+      ? out.waitTotalMs / out.waitReads : 0;
     return out;
+  }
+
+  /* Fecha o período do medidor de espera (overlay/log a cada
+     ~1 s): média/pior do período + hits de prefetch nele, e
+     zera os contadores de período de todos os leitores. */
+  function takeWaitPeriod(readers) {
+    var out = {
+      reads: 0, totalMs: 0, avgMs: 0, maxMs: 0, prefetchHits: 0
+    };
+    (readers || []).forEach(function (r) {
+      var s = r.stats;
+      out.reads += s.waitPeriodReads || 0;
+      out.totalMs += s.waitPeriodTotalMs || 0;
+      if ((s.waitPeriodMaxMs || 0) > out.maxMs)
+        out.maxMs = s.waitPeriodMaxMs;
+      out.prefetchHits += s.waitPeriodPrefetchHits || 0;
+      s.waitPeriodReads = 0;
+      s.waitPeriodTotalMs = 0;
+      s.waitPeriodMaxMs = 0;
+      s.waitPeriodPrefetchHits = 0;
+    });
+    out.avgMs = out.reads ? out.totalMs / out.reads : 0;
+    return out;
+  }
+
+  function formatMs(ms) {
+    return ms.toFixed(ms < 10 ? 2 : 1).replace('.', ',');
+  }
+
+  /* Linha do medidor: espera-disco separada do emu/render/
+     apres — é o tempo que o worker ficou bloqueado no disco. */
+  function waitLine(period) {
+    if (!period || !period.reads)
+      return 'espera-disco: sem leitura no período';
+    return 'espera-disco média ' + formatMs(period.avgMs) +
+      ' ms · pior ' + formatMs(period.maxMs) + ' ms · ' +
+      period.reads + ' leitura(s) no período · prefetch ' +
+      period.prefetchHits + ' hits no período';
   }
 
   function formatMiB(bytes) {
@@ -452,10 +889,16 @@
       ? (stats.bytesTransferred * 100 / stats.total)
         .toFixed(1).replace('.', ',')
       : '0,0';
-    return 'disco sob demanda: ' + formatMiB(stats.bytesTransferred) +
+    var line = 'disco sob demanda: ' +
+      formatMiB(stats.bytesTransferred) +
       ' de ' + formatMiB(stats.total) + ' MiB lidos (' + pct +
       '%) · ' + stats.range206 + ' respostas Range 206 · cache ' +
       stats.cacheHits + ' hits';
+    if (stats.prefetchRequests || stats.prefetchHits)
+      line += ' · prefetch ' + (stats.prefetchHits || 0) +
+        ' hits (' + formatMiB(stats.prefetchBytes || 0) +
+        ' MiB adiantados)';
+    return line;
   }
 
   var api = {
@@ -467,6 +910,8 @@
     createOpfsCache: createOpfsCache,
     RangeReader: RangeReader,
     sumStats: sumStats,
+    takeWaitPeriod: takeWaitPeriod,
+    waitLine: waitLine,
     statsLine: statsLine
   };
 

@@ -44,7 +44,7 @@
  * Protocolo (docs/NETPLAY.md, seção web/servidor):
  *   -> {t:'list'}                       <- {t:'rooms', rooms:[sala…]}
  *      (quem listou fica "lobby": recebe {t:'rooms'} a cada mudança)
- *   -> {t:'create', room?, game, system, host, maxPlayers (web 2..4),
+ *   -> {t:'create', room?, game, system, host, maxPlayers (2..8),
  *        client:'web'|'native', transports:['webrtc']|['udp','webrtc'],
  *        transport:'udp'|'webrtc' (escolha do host),
  *        gameMeta:{name,system,sizeBytes,sha256,offerTemporary},
@@ -59,7 +59,22 @@
  *       que não fala WebRTC; o relay só endereça, não interpreta)
  *                                       <- {t:'signal', from, data}
  *   -> {t:'heartbeat'}                  <- {t:'heartbeat-ack', ts}
- *   -> {t:'update', delayMode, delay, game, system}  (host atualiza)
+ *   -> {t:'update'|'delay-update', delayMode, delay} (só host;
+ *        guest: not-host; inválido: bad-delay. Auto = média de
+ *        latência em janela de 1 min fixada pelo cliente/host)
+ *   -> {t:'status', status:'synced'|'playing'|'ready'}
+ *   -> {t:'transfer-request'|'transfer-progress'|
+ *        'transfer-complete'|'transfer-failed'} (guest) e
+ *        'transfer-accept'|'transfer-decline' (host): controle da
+ *        cópia temporária; bytes seguem P2P, nunca por aqui.
+ *        transfer-complete aceito mesmo sem request/accept
+ *        prévios (negociação só P2P) e limpa o status da sala.
+ *   create/join com sala ativa (conexão ou mesmo clientId
+ *   estável da instância) -> error already-in-room; libera ao
+ *   sair/desconectar/expirar. Sala pública traz status/
+ *   statusText (waiting-players|waiting-transfer|transferring|
+ *   transfer-complete|ready|synced|playing), transferState,
+ *   pendingTransfers, delayMode/delay/delayAutoWindowMs.
  *   -> {t:'fallback', reason}           <- {t:'transport', transport,
  *                                           effectiveTransport, reason}
  *   -> {t:'leave'}                      sala fecha se o host sair
@@ -174,6 +189,156 @@ function cleanText(v, max) {
 function cleanDelay(v) {
   const n = parseInt(v, 10);
   return Number.isInteger(n) ? Math.max(1, Math.min(8, n)) : 2;
+}
+/* Teto por sistema — MESMAS regras de
+   netplay-server/src/netplay-protocol.js; mudou lá, muda aqui.
+   konami/capcom/n64 até 4, neogeo/galaga/umk3/ps1/saturn/nds/psp/megadrive até 2, snes/nes 8;
+   acima em sistema conhecido = bad-max-players, nunca trunca. */
+const SYSTEM_MAX_PLAYERS = { snes: 8, nes: 8, konami: 4, capcom: 4, n64: 4,
+  neogeo: 2, galaga: 2, umk3: 2, ps1: 2, saturn: 2, nds: 2, psp: 2, megadrive: 2 };
+const SYSTEM_ALIASES = { 'neo-geo': 'neogeo', 'neo_geo': 'neogeo',
+  cps1: 'capcom', 'capcom-cps1': 'capcom',
+  tmnt: 'konami', 'konami-tmnt': 'konami',
+    md: 'megadrive', genesis: 'megadrive', megadriver: 'megadrive',
+    z64: 'n64', v64: 'n64' };
+function normalizeSystem(v) {
+  const s = cleanText(v, 24).toLowerCase();
+  return SYSTEM_ALIASES[s] || s;
+}
+function systemMaxPlayers(system) {
+  const cap = SYSTEM_MAX_PLAYERS[normalizeSystem(system)];
+  return cap == null ? null : cap;
+}
+function validateMaxPlayers(msg, meta) {
+  msg = msg || {};
+  const system = normalizeSystem((meta && meta.system) || msg.system || '');
+  const cap = systemMaxPlayers(system);
+  if (cap == null) {
+    return { ok: true, system: system || null, systemMaxPlayers: null,
+      maxPlayers: Math.max(2, Math.min(8, parseInt(msg.maxPlayers, 10) || 2)) };
+  }
+  if (msg.maxPlayers == null) {
+    return { ok: true, system, systemMaxPlayers: cap, maxPlayers: 2 };
+  }
+  if (!Number.isInteger(msg.maxPlayers) ||
+      msg.maxPlayers < 2 || msg.maxPlayers > cap) {
+    return { ok: false, code: 'bad-max-players',
+      message: 'sala de ' + system + ' vai de 2 a ' + cap +
+        ' jogadores (o jogo lê até ' + cap + ' pads); maxPlayers=' +
+        JSON.stringify(msg.maxPlayers) +
+        ' recusado — crie a sala com até ' + cap,
+      details: { system, systemMaxPlayers: cap,
+        maxPlayers: msg.maxPlayers } };
+  }
+  return { ok: true, system, systemMaxPlayers: cap,
+    maxPlayers: msg.maxPlayers };
+}
+/* Delay/status/uma-sala-por-cliente — MESMAS regras de
+   netplay-server/src/netplay-protocol.js; mudou lá, muda aqui. */
+const DELAY_AUTO_WINDOW_MS = 60000;
+function validateDelayUpdate(msg) {
+  const out = {};
+  if (msg && msg.delayMode != null) {
+    if (msg.delayMode !== 'auto' && msg.delayMode !== 'manual') {
+      return { ok: false, code: 'bad-delay',
+        message: "delayMode deve ser 'auto' ou 'manual'" };
+    }
+    out.delayMode = msg.delayMode;
+  }
+  if (msg && msg.delay != null) {
+    if (!Number.isInteger(msg.delay) || msg.delay < 1 || msg.delay > 8) {
+      return { ok: false, code: 'bad-delay',
+        message: 'delay deve ser inteiro de 1 a 8 quadros' };
+    }
+    out.delay = msg.delay;
+  }
+  return { ok: true, delayMode: out.delayMode, delay: out.delay };
+}
+const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+function cleanClientId(v) {
+  return typeof v === 'string' && CLIENT_ID_RE.test(v.trim())
+    ? v.trim() : null;
+}
+function alreadyInRoomMessage(roomId, player) {
+  return 'você já está na sala ' + roomId + ' como jogador ' +
+    (player + 1) + '; saia da sala atual (ou desconecte) antes de ' +
+    'criar ou entrar em outra sala';
+}
+const STATUS_TEXT = {
+  'waiting-players': 'aguardando jogadores',
+  'waiting-transfer': 'aguardando transferência temporária',
+  'transferring': 'transferindo jogo temporário',
+  'transfer-complete': 'transferência concluída — aguardando sincronização',
+  'ready': 'pronto — aguardando sincronização',
+  'synced': 'sincronizado',
+  'playing': 'jogando'
+};
+function playerStatus(peer) {
+  let status;
+  if (peer.syncState === 'playing') status = 'playing';
+  else if (peer.syncState === 'synced') status = 'synced';
+  else if (!peer.ready) status = 'waiting-transfer';
+  else if (peer.gameState === 'temporary') status = 'transfer-complete';
+  else status = 'ready';
+  return { status, statusText: STATUS_TEXT[status] };
+}
+function roomStatus(peers, transfers) {
+  const list = peers || [], trs = transfers || [];
+  const pending = trs.filter((tr) =>
+    ['offered', 'requested', 'transferring', 'declined', 'failed']
+      .includes(tr.state)).length;
+  let transferState = 'none';
+  if (trs.some((tr) => tr.state === 'transferring')) transferState = 'transferring';
+  else if (trs.some((tr) =>
+    ['offered', 'requested', 'declined'].includes(tr.state))) transferState = 'waiting';
+  else if (trs.some((tr) => tr.state === 'failed')) transferState = 'failed';
+  else if (trs.some((tr) => tr.state === 'complete')) transferState = 'complete';
+  let status;
+  if (transferState === 'transferring') status = 'transferring';
+  else if (pending > 0 || list.some((x) => !x.ready)) status = 'waiting-transfer';
+  else if (list.length < 2) status = 'waiting-players';
+  else if (list.every((x) =>
+      x.syncState === 'synced' || x.syncState === 'playing')) {
+    status = list.some((x) => x.syncState === 'playing') ? 'playing' : 'synced';
+  } else if (transferState === 'complete') status = 'transfer-complete';
+  else status = 'ready';
+  return { status, statusText: STATUS_TEXT[status], transferState,
+    pendingTransfers: pending,
+    readyPlayers: list.filter((x) => x.ready).length,
+    syncedPlayers: list.filter((x) =>
+      x.syncState === 'synced' || x.syncState === 'playing').length };
+}
+function normalizeSha256(v) {
+  return typeof v === 'string' && /^[0-9a-fA-F]{64}$/.test(v.trim())
+    ? v.trim().toLowerCase() : null;
+}
+/* Plano de entrada do guest (espelho de planJoin do protocolo):
+   mesmo hash = local/pronto; sem jogo e <=50 MiB oferecido =
+   temporary-transfer aguardando cópia; acima/não oferecido sem
+   mesmo hash = recusado sem ocupar vaga. */
+function planJoin(meta, guestSha256Raw) {
+  if (!meta) return { ok: true, mode: 'legacy', requiresTransfer: false, ready: true };
+  const guestSha256 = normalizeSha256(guestSha256Raw);
+  if (guestSha256Raw != null && guestSha256Raw !== '' && !guestSha256) {
+    return { ok: false, code: 'bad-game-hash',
+      message: 'gameSha256 do guest deve ser SHA-256 hex (64 caracteres) ou ausente se ele não tem o jogo' };
+  }
+  if (guestSha256 && guestSha256 === meta.sha256) {
+    return { ok: true, mode: 'local', requiresTransfer: false, ready: true };
+  }
+  if (meta.transferable) {
+    return { ok: true, mode: 'temporary-transfer', requiresTransfer: true,
+      ready: false,
+      transfer: { sizeBytes: meta.sizeBytes, sha256: meta.sha256 } };
+  }
+  return { ok: false, code: 'game-hash-required',
+    message: 'guest precisa ter o mesmo arquivo local (mesmo SHA-256 do host ' +
+      meta.sha256 + '): ' +
+      (meta.sizeBytes > TRANSFER_LIMIT_BYTES
+        ? 'o jogo passa do limite de 50 MB (50 MiB) p/ transferência temporária'
+        : 'o host não oferece cópia temporária deste jogo'),
+    details: { sizeBytes: meta.sizeBytes, sha256: meta.sha256,
+      transferLimitBytes: TRANSFER_LIMIT_BYTES, transferable: false } };
 }
 /* Transporte por sala — MESMAS regras de
    netplay-server/src/protocol.js (planCreateTransport/
@@ -311,6 +476,7 @@ function attachNetplayRelay(server, opts) {
   const rooms = new Map(); // id -> sala
   const lobby = new Set(); // conns que pediram list (recebem updates)
   const conns = new Set(); // todas as conexões (p/ fechar limpo)
+  const clientRooms = new Map(); // clientId -> conn em sala
   // Contadores p/ prova/auditoria (mesmos nomes do servidor de
   // salas): binário em effectiveTransport udp/webrtc é recusado e
   // binaryRelayed fica 0 — inputs não passam pelo websocket.
@@ -319,12 +485,20 @@ function attachNetplayRelay(server, opts) {
     binaryReceived: 0, binaryRefusedP2p: 0, binaryRefusedTooLarge: 0,
     binaryRelayed: 0, ctlRelayed: 0, ctlRefusedP2p: 0,
     fallbackDeclared: 0, roomsCreated: 0,
-    transportIncompatible: 0, badTransport: 0
+    transportIncompatible: 0, badTransport: 0,
+    alreadyInRoomRefused: 0, delayUpdates: 0, statusUpdates: 0,
+    badMaxPlayers: 0
   };
 
+  function publicTransfer(tr) {
+    return { id: tr.id, guest: tr.guest, state: tr.state, via: tr.via,
+      sizeBytes: tr.sizeBytes, sha256: tr.sha256,
+      receivedBytes: tr.receivedBytes, temporary: true, persist: false };
+  }
   function publicRoom(room) {
     const peers = Array.from(room.peers.values())
       .sort((a, b) => a.player - b.player);
+    const st = roomStatus(peers, Array.from(room.transfers.values()));
     return {
       id: room.id,
       game: room.game,
@@ -332,8 +506,15 @@ function attachNetplayRelay(server, opts) {
       host: room.host,
       players: room.peers.size,
       maxPlayers: room.maxPlayers,
+      systemMaxPlayers: systemMaxPlayers(room.system),
+      status: st.status, statusText: st.statusText,
+      transferState: st.transferState,
+      pendingTransfers: st.pendingTransfers,
+      readyPlayers: st.readyPlayers, syncedPlayers: st.syncedPlayers,
       delayMode: room.delayMode,
       delay: room.delay,
+      delayAutoWindowMs: DELAY_AUTO_WINDOW_MS,
+      delayUpdatedAt: room.delayUpdatedAt || room.createdAt,
       transport: room.transport,
       effectiveTransport: room.effectiveTransport,
       p2p: isP2pEffective(room),
@@ -341,8 +522,14 @@ function attachNetplayRelay(server, opts) {
       playerNames: peers.map((c) => c.name),
       // Nº de cada jogador (playerNames erra o índice com vaga
       // no meio, ex.: jogadores 1 e 3 esperando o 2).
-      playersDetail: peers.map((c) => ({
-        player: c.player, name: c.name, client: c.client || null })),
+      playersDetail: peers.map((c) => {
+        const ps = playerStatus(c);
+        return { player: c.player, name: c.name, client: c.client || null,
+          ready: c.ready, gameState: c.gameState,
+          status: ps.status, statusText: ps.statusText,
+          syncState: c.syncState || null };
+      }),
+      transfers: Array.from(room.transfers.values()).map(publicTransfer),
       // Metadados do jogo do host (null = legado sem metadados);
       // gameTransfer é o espelho legado ({size}) p/ cliente antigo.
       gameMeta: room.gameMeta || null,
@@ -353,9 +540,16 @@ function attachNetplayRelay(server, opts) {
       } : null
     };
   }
-  function listRooms() {
+  /* Lista por cliente: web só vê sala WebRTC/relay (UDP puro é
+   * invisível na web; só nativo cria/vê/entra). Sem client
+   * declarado (legado/HTTP) mantém a lista completa. */
+  function listRooms(client) {
     return Array.from(rooms.values())
+      .filter((room) => client !== 'web' || room.transport !== 'udp')
       .sort((a, b) => a.createdAt - b.createdAt).map(publicRoom);
+  }
+  function roomsMsgFor(conn) {
+    return { t: 'rooms', rooms: listRooms(conn && conn.listClient) };
   }
   function sendJson(conn, obj) {
     if (!conn.closed) conn.socket.write(encodeFrame(0x1, Buffer.from(JSON.stringify(obj))));
@@ -365,8 +559,7 @@ function attachNetplayRelay(server, opts) {
   }
   function broadcastLobby() {
     if (!lobby.size) return;
-    const msg = { t: 'rooms', rooms: listRooms() };
-    for (const conn of lobby) sendJson(conn, msg);
+    for (const conn of lobby) sendJson(conn, roomsMsgFor(conn));
   }
   function broadcastRoom(room, obj, except) {
     for (const conn of room.peers.values()) {
@@ -376,6 +569,53 @@ function attachNetplayRelay(server, opts) {
   function transportMsg(room, reason) {
     return { t: 'transport', transport: room.transport,
       effectiveTransport: room.effectiveTransport, reason };
+  }
+  function roomUpdatedMsg(room) {
+    const pub = publicRoom(room);
+    return { t: 'room-updated', room: pub, status: pub.status,
+      statusText: pub.statusText, delayMode: pub.delayMode,
+      delay: pub.delay, delayAutoWindowMs: pub.delayAutoWindowMs,
+      delayUpdatedAt: pub.delayUpdatedAt };
+  }
+  function releaseClient(conn) {
+    if (conn.clientId && clientRooms.get(conn.clientId) === conn) {
+      clientRooms.delete(conn.clientId);
+    }
+  }
+  function refuseIfAlreadyInRoom(conn, msg, fail) {
+    if (conn.roomRef) {
+      fail('already-in-room',
+        alreadyInRoomMessage(conn.roomRef.id, conn.player),
+        { room: conn.roomRef.id, player: conn.player });
+      return true;
+    }
+    if (msg.clientId != null && !cleanClientId(msg.clientId)) {
+      fail('bad-client-id',
+        'clientId deve ter 8-64 caracteres [A-Za-z0-9_-] ' +
+        '(identidade estável da instância do cliente)');
+      return true;
+    }
+    const clientId = cleanClientId(msg.clientId);
+    if (clientId) {
+      const other = clientRooms.get(clientId);
+      if (other && other !== conn && !other.closed && other.roomRef) {
+        fail('already-in-room',
+          alreadyInRoomMessage(other.roomRef.id, other.player),
+          { room: other.roomRef.id, player: other.player });
+        return true;
+      }
+    }
+    return false;
+  }
+  function cancelTransfers(room, why) {
+    for (const tr of room.transfers.values()) {
+      if (tr.state === 'complete' || tr.state === 'cancelled') continue;
+      tr.state = 'cancelled';
+      const pub = publicRoom(room);
+      broadcastRoom(room, { t: 'transfer-cancelled',
+        transfer: publicTransfer(tr), reason: why, room: pub,
+        status: pub.status, statusText: pub.statusText });
+    }
   }
 
   function closeConn(conn, code, reason) {
@@ -396,20 +636,36 @@ function attachNetplayRelay(server, opts) {
      da lista — quem ficou recebe peer-left + room-closed. */
   function leaveRoom(conn, why) {
     const room = conn.roomRef;
-    if (!room) return;
+    if (!room) { releaseClient(conn); return; }
     conn.roomRef = null;
+    releaseClient(conn);
     const wasPlayer = conn.player;
     conn.player = -1;
+    conn.ready = false; conn.syncState = null;
     room.peers.delete(wasPlayer);
+    if (wasPlayer !== 0) {
+      const tr = room.transfers.get(wasPlayer);
+      if (tr && tr.state !== 'complete') {
+        tr.state = 'cancelled';
+        const pub = publicRoom(room);
+        broadcastRoom(room, { t: 'transfer-cancelled',
+          transfer: publicTransfer(tr), reason: 'guest-left',
+          room: pub, status: pub.status, statusText: pub.statusText });
+      }
+      room.transfers.delete(wasPlayer);
+    }
     if (wasPlayer === 0 || room.peers.size === 0) {
+      cancelTransfers(room, why || 'host-left');
       rooms.delete(room.id);
       for (const other of room.peers.values()) {
         other.roomRef = null;
         other.player = -1;
+        other.ready = false; other.syncState = null;
+        releaseClient(other);
         sendJson(other, { t: 'peer-left', player: wasPlayer, room: publicRoom(room) });
         sendJson(other, { t: 'room-closed', room: room.id, reason: why || 'host-left' });
       }
-      room.peers.clear();
+      room.peers.clear(); room.transfers.clear();
       log('netplay: sala ' + room.id + ' fechada (' + (why || 'host-left') + ')');
     } else {
       broadcastRoom(room, { t: 'peer-left', player: wasPlayer, room: publicRoom(room) });
@@ -418,7 +674,7 @@ function attachNetplayRelay(server, opts) {
     broadcastLobby();
   }
 
-  function makeRoom(id, msg, meta, tplan) {
+  function makeRoom(id, msg, meta, tplan, maxPlayers) {
     const room = {
       id,
       game: meta ? meta.name
@@ -426,24 +682,25 @@ function attachNetplayRelay(server, opts) {
       system: meta ? meta.system
         : (cleanText(msg.system, 24).toLowerCase() || '?'),
       host: cleanText(msg.host || msg.name, 40) || 'Jogador 1',
-      // Web cria sala de 2..4 (padrão 2); a sinalização aceita
-      // até 8 p/ cliente nativo, e a lista mostra o teto real.
-      maxPlayers: Math.max(2, Math.min(8, parseInt(msg.maxPlayers, 10) || 2)),
+      // Já validado por validateMaxPlayers (teto do sistema).
+      maxPlayers,
       delayMode: msg.delayMode === 'manual' ? 'manual' : 'auto',
       delay: cleanDelay(msg.delay),
+      delayUpdatedAt: now(),
       transport: tplan.transport,
       effectiveTransport: tplan.effectiveTransport,
       createdAt: now(),
       lastSeen: now(),
       gameMeta: meta || null,
-      peers: new Map()
+      peers: new Map(),
+      transfers: new Map()
     };
     rooms.set(id, room);
     counters.roomsCreated++;
     return room;
   }
 
-  function enterRoom(conn, room, msg, tplan) {
+  function enterRoom(conn, room, msg, tplan, plan) {
     let slot = -1;
     for (let i = 0; i < room.maxPlayers; i++) {
       if (!room.peers.has(i)) { slot = i; break; }
@@ -457,6 +714,13 @@ function attachNetplayRelay(server, opts) {
     conn.transports = tplan ? tplan.transports : null;
     conn.player = slot;
     conn.roomRef = room;
+    conn.syncState = null;
+    conn.clientId = cleanClientId(msg.clientId);
+    if (conn.clientId) clientRooms.set(conn.clientId, conn);
+    conn.ready = slot === 0 ? true : !!(plan && plan.ready);
+    conn.gameState = slot === 0 ? 'host'
+      : plan && plan.mode === 'temporary-transfer' ? 'waiting-transfer'
+      : plan && plan.mode === 'local' ? 'local' : 'legacy';
     room.peers.set(slot, conn);
     room.lastSeen = now();
     // Cliente legado sem P2P numa sala udp/webrtc: só o
@@ -466,12 +730,30 @@ function attachNetplayRelay(server, opts) {
       room.effectiveTransport = tplan.downgradeTo;
       broadcastRoom(room, transportMsg(room, 'cliente legado sem P2P entrou'), conn);
     }
+    let transfer = null;
+    if (slot !== 0 && plan && plan.requiresTransfer) {
+      transfer = {
+        id: crypto.randomBytes(8).toString('hex'), guest: slot,
+        state: 'offered', via: 'p2p',
+        sizeBytes: plan.transfer.sizeBytes, sha256: plan.transfer.sha256,
+        receivedBytes: 0
+      };
+      room.transfers.set(slot, transfer);
+    }
     lobby.delete(conn);
+    const pubJoined = publicRoom(room);
     sendJson(conn, {
       t: 'joined', player: slot, peers: room.peers.size,
-      room: publicRoom(room),
+      room: pubJoined,
+      status: pubJoined.status, statusText: pubJoined.statusText,
+      delayMode: room.delayMode, delay: room.delay,
+      delayAutoWindowMs: DELAY_AUTO_WINDOW_MS,
       transport: room.transport,
       effectiveTransport: room.effectiveTransport,
+      joinPlan: plan ? { mode: plan.mode,
+        requiresTransfer: !!plan.requiresTransfer, ready: conn.ready } : undefined,
+      transfer: transfer ? publicTransfer(transfer) : undefined,
+      fileRelay: false, transferLimitBytes: TRANSFER_LIMIT_BYTES,
       iceServers: opts.iceServers || undefined, // STUN/TURN do servidor, se configurado
       // compat legado: clientes antigos leem room como string
       roomId: room.id
@@ -479,11 +761,22 @@ function attachNetplayRelay(server, opts) {
     broadcastRoom(room, { t: 'peer-joined', player: slot, name: conn.name, room: publicRoom(room) }, conn);
     // compat legado: {t:'peer', peers:2} quando o segundo entra
     if (room.peers.size === 2) {
-      for (const p of room.peers.values()) sendJson(p, { t: 'peer', peers: 2 });
+      for (const peer of room.peers.values()) sendJson(peer, { t: 'peer', peers: 2 });
+    }
+    if (transfer) {
+      const note = {
+        t: 'transfer-required', transfer: publicTransfer(transfer),
+        via: 'p2p', fileRelayAvailable: false,
+        nota: 'guest recebe copia temporaria direto do host (P2P); servidor nao recebe nem grava o jogo'
+      };
+      sendJson(conn, note);
+      const host = room.peers.get(0);
+      if (host) sendJson(host, note);
     }
     log('netplay: sala ' + room.id + ' jogador ' + (slot + 1) +
       ' entrou (' + room.peers.size + '/' + room.maxPlayers + ', ' +
-      room.transport + '/' + room.effectiveTransport + ')');
+      room.transport + '/' + room.effectiveTransport +
+      (transfer ? ', aguardando transferência temporária' : '') + ')');
     broadcastLobby();
     return true;
   }
@@ -494,9 +787,12 @@ function attachNetplayRelay(server, opts) {
     const t = now();
     for (const room of Array.from(rooms.values())) {
       if (t - room.lastSeen > roomTtlMs) {
+        cancelTransfers(room, 'expired');
         for (const conn of Array.from(room.peers.values())) {
           sendJson(conn, { t: 'room-closed', room: room.id, reason: 'expired' });
           conn.roomRef = null; conn.player = -1;
+          conn.ready = false; conn.syncState = null;
+          releaseClient(conn);
         }
         rooms.delete(room.id);
         log('netplay: sala ' + room.id + ' expirada (sem heartbeat)');
@@ -526,7 +822,8 @@ function attachNetplayRelay(server, opts) {
 
     const conn = {
       socket, roomRef: null, player: -1, name: '', closed: false,
-      client: null, transports: null,
+      client: null, transports: null, clientId: null, syncState: null,
+      ready: false, gameState: 'legacy',
       msgWindowStart: Date.now(), msgCount: 0, lastSeen: Date.now()
     };
     conns.add(conn);
@@ -536,10 +833,13 @@ function attachNetplayRelay(server, opts) {
     }, 30000);
     if (idleTimer.unref) idleTimer.unref();
 
-    function fail(code, message) {
+    function fail(code, message, details) {
       if (code === 'transport-incompatible') counters.transportIncompatible++;
       if (code === 'bad-transport') counters.badTransport++;
-      sendJson(conn, { t: 'error', code, message });
+      if (code === 'already-in-room') counters.alreadyInRoomRefused++;
+      if (code === 'bad-max-players') counters.badMaxPlayers++;
+      sendJson(conn, { t: 'error', code, message,
+        details: details || undefined });
     }
 
     const parser = makeFrameParser(
@@ -593,11 +893,15 @@ function attachNetplayRelay(server, opts) {
         switch (msg.t) {
           case 'list': {
             if (!room) lobby.add(conn);
-            sendJson(conn, { t: 'rooms', rooms: listRooms() });
+            // Web declara client:'web' e recebe só WebRTC/relay;
+            // nativo declara 'native' e vê também UDP puro.
+            conn.listClient = msg.client === 'web' ? 'web'
+              : msg.client === 'native' ? 'native' : conn.listClient;
+            sendJson(conn, roomsMsgFor(conn));
             return;
           }
           case 'create': {
-            if (room) { fail('already-in-room', 'já está numa sala; saia antes de criar outra'); return; }
+            if (refuseIfAlreadyInRoom(conn, msg, fail)) return;
             let id = cleanText(msg.room, 32);
             if (id && !ROOM_RE.test(id)) {
               fail('bad-room', 'código de sala inválido (1-32 letras/números/-/_)');
@@ -609,11 +913,15 @@ function attachNetplayRelay(server, opts) {
             if (!tp.ok) { fail(tp.code, tp.message); return; }
             const v = validateGameMeta(msg);
             if (!v.ok) { fail(v.code, v.message); return; }
-            enterRoom(conn, makeRoom(id, msg, v.meta, tp), msg, tp);
+            const mp = validateMaxPlayers(msg, v.meta);
+            if (!mp.ok) { fail(mp.code, mp.message, mp.details); return; }
+            enterRoom(conn, makeRoom(id, msg, v.meta, tp, mp.maxPlayers),
+              msg, tp,
+              { mode: 'host', requiresTransfer: false, ready: true });
             return;
           }
           case 'join': {
-            if (room) { fail('already-in-room', 'já está numa sala'); return; }
+            if (refuseIfAlreadyInRoom(conn, msg, fail)) return;
             const id = String(msg.room || '');
             if (!ROOM_RE.test(id)) {
               fail('bad-room', 'código de sala inválido (1-32 letras/números/-/_)');
@@ -635,12 +943,36 @@ function attachNetplayRelay(server, opts) {
               if (!tp.ok) { fail(tp.code, tp.message); return; }
               const v = validateGameMeta(msg);
               if (!v.ok) { fail(v.code, v.message); return; }
-              target = makeRoom(id, msg, v.meta, tp);
-            } else {
-              tp = planJoinTransport(target, msg);
-              if (!tp.ok) { fail(tp.code, tp.message); return; }
+              const mp = validateMaxPlayers(msg, v.meta);
+              if (!mp.ok) { fail(mp.code, mp.message, mp.details); return; }
+              target = makeRoom(id, msg, v.meta, tp, mp.maxPlayers);
+              if (!enterRoom(conn, target, msg, tp,
+                  { mode: 'host', requiresTransfer: false, ready: true }) &&
+                  !msg.p2p) {
+                closeConn(conn, 1008, 'sala cheia');
+              }
+              return;
             }
-            if (!enterRoom(conn, target, msg, tp) && !msg.p2p) {
+            tp = planJoinTransport(target, msg);
+            if (!tp.ok) { fail(tp.code, tp.message); return; }
+            if (target.peers.size >= target.maxPlayers) {
+              fail('room-full', 'sala cheia (' + target.maxPlayers + ' jogadores)');
+              if (!msg.p2p) closeConn(conn, 1008, 'sala cheia');
+              return;
+            }
+            const plan = planJoin(target.gameMeta,
+              msg.gameSha256 != null ? msg.gameSha256 : msg.sha256);
+            if (!plan.ok) {
+              fail(plan.code, plan.message, plan.details);
+              const pubRef = publicRoom(target);
+              broadcastRoom(target, { t: 'join-refused', code: plan.code,
+                message: plan.message,
+                guestName: cleanText(msg.name || msg.host, 40),
+                room: pubRef, status: pubRef.status,
+                statusText: pubRef.statusText });
+              return;
+            }
+            if (!enterRoom(conn, target, msg, tp, plan) && !msg.p2p) {
               closeConn(conn, 1008, 'sala cheia'); // legado esperava fechar
             }
             return;
@@ -654,23 +986,217 @@ function attachNetplayRelay(server, opts) {
             sendJson(conn, { t: 'heartbeat-ack', ts: now() });
             return;
           }
-          case 'update': {
-            if (!room || conn.player !== 0) { fail('not-host', 'só o host atualiza a sala'); return; }
-            if (msg.delayMode) room.delayMode = msg.delayMode === 'manual' ? 'manual' : 'auto';
-            if (msg.delay != null) room.delay = cleanDelay(msg.delay);
-            if (msg.gameMeta != null || msg.gameTransfer != null) {
+          case 'update':
+          case 'delay-update': {
+            const querDelay = msg.delayMode != null || msg.delay != null;
+            if (!room || conn.player !== 0) {
+              fail('not-host', querDelay
+                ? 'só o host pode alterar o delay da sala ' +
+                  '(delayMode/delay); guest só lê o valor anunciado'
+                : 'só o host atualiza a sala');
+              return;
+            }
+            const dv = validateDelayUpdate(msg);
+            if (!dv.ok) { fail(dv.code, dv.message); return; }
+            if (msg.t === 'update' &&
+                (msg.gameMeta != null || msg.gameTransfer != null)) {
               if (room.peers.size > 1) {
                 fail('game-meta-locked', 'metadados do jogo não mudam com guest na sala');
                 return;
               }
               const v = validateGameMeta(msg);
               if (!v.ok) { fail(v.code, v.message); return; }
+              const cap = v.meta ? systemMaxPlayers(v.meta.system) : null;
+              if (cap != null && room.maxPlayers > cap) {
+                const mp = validateMaxPlayers(
+                  { maxPlayers: room.maxPlayers }, v.meta);
+                fail(mp.code, mp.message, mp.details); return;
+              }
               room.gameMeta = v.meta;
               if (v.meta) { room.game = v.meta.name; room.system = v.meta.system; }
             }
-            if (msg.game && !room.gameMeta) room.game = cleanText(msg.game, 120);
-            if (msg.system && !room.gameMeta) room.system = cleanText(msg.system, 24).toLowerCase();
-            broadcastRoom(room, { t: 'room-updated', room: publicRoom(room) });
+            if (msg.t === 'update' && msg.system && !room.gameMeta) {
+              const cap = systemMaxPlayers(msg.system);
+              if (cap != null && room.maxPlayers > cap) {
+                const mp = validateMaxPlayers(
+                  { maxPlayers: room.maxPlayers, system: msg.system }, null);
+                fail(mp.code, mp.message, mp.details); return;
+              }
+            }
+            if (dv.delayMode) room.delayMode = dv.delayMode;
+            if (dv.delay != null) room.delay = dv.delay;
+            if (querDelay) { room.delayUpdatedAt = now(); counters.delayUpdates++; }
+            if (msg.t === 'update' && msg.game && !room.gameMeta) room.game = cleanText(msg.game, 120);
+            if (msg.t === 'update' && msg.system && !room.gameMeta) room.system = cleanText(msg.system, 24).toLowerCase();
+            broadcastRoom(room, roomUpdatedMsg(room));
+            broadcastLobby();
+            return;
+          }
+          case 'status': {
+            if (!room) { fail('not-in-room', 'status fora de sala'); return; }
+            if (!['synced', 'playing', 'ready'].includes(msg.status)) {
+              fail('bad-status',
+                "status deve ser 'synced', 'playing' ou 'ready'");
+              return;
+            }
+            if (msg.status !== 'ready' && !conn.ready) {
+              fail('not-ready',
+                'transferência temporária ainda não concluída: ' +
+                'só anuncie sincronizado/jogando depois do ' +
+                'transfer-complete com o SHA-256 conferido');
+              return;
+            }
+            conn.syncState = msg.status === 'ready' ? null : msg.status;
+            counters.statusUpdates++;
+            broadcastRoom(room, roomUpdatedMsg(room));
+            broadcastLobby();
+            return;
+          }
+          case 'transfer-request': {
+            if (!room) { fail('not-in-room', 'transfer-request fora de sala'); return; }
+            if (conn.player === 0) { fail('not-guest', 'quem pede a cópia temporária é o guest'); return; }
+            const tr = room.transfers.get(conn.player);
+            if (!tr) { fail('no-transfer', 'nenhuma transferência pendente p/ você nesta sala'); return; }
+            if (msg.via === 'relay') {
+              fail('file-relay-disabled',
+                'relay de arquivo desligado neste servidor: transferência temporária é P2P ' +
+                '(DataChannel/UDP direto do host) ou guest entra com o mesmo SHA-256 local');
+              return;
+            }
+            if (!['offered', 'declined', 'failed'].includes(tr.state)) {
+              fail('bad-transfer-state', 'transferência em estado ' + tr.state);
+              return;
+            }
+            tr.via = 'p2p'; tr.state = 'requested'; tr.receivedBytes = 0;
+            const pub = publicRoom(room);
+            const reqMsg = { t: 'transfer-requested', from: conn.player,
+              transfer: publicTransfer(tr), room: pub,
+              status: pub.status, statusText: pub.statusText };
+            const host = room.peers.get(0);
+            if (host) sendJson(host, reqMsg);
+            sendJson(conn, reqMsg);
+            broadcastLobby();
+            return;
+          }
+          case 'transfer-accept':
+          case 'transfer-decline': {
+            if (!room || conn.player !== 0) { fail('not-host', 'só o host aceita/recusa a transferência'); return; }
+            let tr = Number.isInteger(msg.guest)
+              ? room.transfers.get(msg.guest) : null;
+            if (!tr && room.transfers.size === 1) {
+              tr = Array.from(room.transfers.values())[0];
+            }
+            if (!tr || tr.state !== 'requested') {
+              fail('bad-transfer-state', 'nenhuma transferência pedida aguardando o host');
+              return;
+            }
+            const guest = room.peers.get(tr.guest);
+            if (msg.t === 'transfer-decline') {
+              tr.state = 'declined';
+              const pub = publicRoom(room);
+              if (guest) sendJson(guest, { t: 'transfer-declined',
+                transfer: publicTransfer(tr),
+                reason: cleanText(msg.reason, 120), room: pub,
+                status: pub.status, statusText: pub.statusText });
+            } else {
+              tr.state = 'transferring'; tr.receivedBytes = 0;
+              const pub = publicRoom(room);
+              const note = { t: 'transfer-accepted',
+                transfer: publicTransfer(tr), room: pub,
+                status: pub.status, statusText: pub.statusText,
+                canal: 'P2P: canal game-transfer (web) / UDP confiável (nativo), direto host->guest' };
+              if (guest) sendJson(guest, note);
+              sendJson(conn, note);
+              log('netplay: sala ' + room.id +
+                ' transferência temporária aceita via p2p (' +
+                tr.sizeBytes + ' bytes, teto ' + TRANSFER_LIMIT_BYTES + ')');
+            }
+            broadcastLobby();
+            return;
+          }
+          case 'transfer-progress': {
+            if (!room || conn.player === 0) { fail('not-guest', 'progresso vem do guest'); return; }
+            const tr = room.transfers.get(conn.player);
+            if (!tr || !['offered', 'requested', 'transferring'].includes(tr.state)) {
+              fail('bad-transfer-state', 'sem transferência em andamento'); return;
+            }
+            const n = msg.receivedBytes;
+            if (!Number.isSafeInteger(n) || n < tr.receivedBytes || n > tr.sizeBytes) {
+              fail('bad-progress', 'receivedBytes deve crescer de 0 até sizeBytes (' + tr.sizeBytes + ')');
+              return;
+            }
+            tr.receivedBytes = n;
+            if (tr.state !== 'transferring') tr.state = 'transferring';
+            const host = room.peers.get(0);
+            if (host) sendJson(host, { t: 'transfer-progress',
+              from: conn.player, transfer: publicTransfer(tr) });
+            return;
+          }
+          case 'transfer-chunk': {
+            fail('file-relay-disabled',
+              'servidor não recebe bytes do jogo: transferência temporária é P2P direto host->guest');
+            return;
+          }
+          case 'transfer-complete': {
+            if (!room || conn.player === 0) { fail('not-guest', 'quem confirma a cópia é o guest'); return; }
+            const tr = room.transfers.get(conn.player);
+            // Aceito sem request/accept prévios (negociação só
+            // P2P): era o que prendia o status em "aguardando
+            // transferência" depois do sync. SHA-256 é a prova.
+            if (!tr || !['offered', 'requested', 'transferring', 'failed'].includes(tr.state)) {
+              fail('bad-transfer-state',
+                'sem transferência ativa p/ concluir (estado ' +
+                (tr ? tr.state : 'nenhuma') + ')');
+              return;
+            }
+            const sha = normalizeSha256(msg.sha256);
+            if (!sha || sha !== tr.sha256) {
+              tr.state = 'failed'; conn.syncState = null;
+              fail('transfer-hash-mismatch',
+                'SHA-256 remontado não bate com o do host; cópia temporária descartada, peça de novo');
+              const host = room.peers.get(0);
+              const pub = publicRoom(room);
+              if (host) sendJson(host, { t: 'transfer-failed',
+                from: conn.player, transfer: publicTransfer(tr),
+                reason: 'hash-mismatch', room: pub,
+                status: pub.status, statusText: pub.statusText });
+              broadcastLobby();
+              return;
+            }
+            tr.state = 'complete'; tr.receivedBytes = tr.sizeBytes;
+            conn.ready = true; conn.gameState = 'temporary';
+            const pub = publicRoom(room);
+            broadcastRoom(room, { t: 'transfer-complete',
+              from: conn.player, transfer: publicTransfer(tr),
+              room: pub, status: pub.status, statusText: pub.statusText });
+            log('netplay: sala ' + room.id +
+              ' transferência temporária concluída (hash confere); status=' +
+              pub.status);
+            broadcastLobby();
+            return;
+          }
+          case 'transfer-failed': {
+            if (!room) { fail('not-in-room', 'transfer-failed fora de sala'); return; }
+            let tr = conn.player !== 0
+              ? room.transfers.get(conn.player)
+              : (Number.isInteger(msg.guest)
+                ? room.transfers.get(msg.guest)
+                : (room.transfers.size === 1
+                  ? Array.from(room.transfers.values())[0] : null));
+            if (!tr || tr.state === 'complete') {
+              fail('bad-transfer-state', 'sem transferência ativa'); return;
+            }
+            tr.state = 'failed';
+            const guest = room.peers.get(tr.guest);
+            if (guest) {
+              guest.ready = false; guest.gameState = 'waiting-transfer';
+              guest.syncState = null;
+            }
+            const pub = publicRoom(room);
+            broadcastRoom(room, { t: 'transfer-failed',
+              from: conn.player, transfer: publicTransfer(tr),
+              reason: cleanText(msg.reason, 120) || 'falhou',
+              room: pub, status: pub.status, statusText: pub.statusText }, conn);
             broadcastLobby();
             return;
           }
@@ -780,14 +1306,15 @@ function createNetplayServer(opts) {
   const relayHolder = {};
   const server = http.createServer(function (req, res) {
     const stats = relayHolder.relay ? relayHolder.relay.stats() : { rooms: 0, players: 0 };
-    let pathname = '/';
-    try { pathname = new URL(req.url, 'http://localhost').pathname; } catch (e) { /* */ }
+    let pathname = '/'; let listClient = null;
+    try { const u = new URL(req.url, 'http://localhost'); pathname = u.pathname;
+      listClient = u.searchParams.get('client'); } catch (e) { /* */ }
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Access-Control-Allow-Origin': '*'
     });
     if (pathname === '/rooms' || pathname === '/rooms.json') {
-      res.end(JSON.stringify({ rooms: relayHolder.relay ? relayHolder.relay.listRooms() : [] }));
+      res.end(JSON.stringify({ rooms: relayHolder.relay ? relayHolder.relay.listRooms(listClient) : [] }));
       return;
     }
     res.end(JSON.stringify({
@@ -796,7 +1323,10 @@ function createNetplayServer(opts) {
       salas: stats.rooms,
       jogadores: stats.players,
       contadores: stats.counters || null,
-      transportePorSala: "host escolhe transport 'udp' (só nativo) ou 'webrtc' (web+nativo); sala pública traz transport + effectiveTransport; web em sala UDP puro: transport-incompatible",
+      transportePorSala: "host escolhe transport 'udp' (só nativo) ou 'webrtc' (web+nativo); sala pública traz transport + effectiveTransport; web só cria/entra WebRTC, sala UDP puro invisível na lista web e join recusado transport-incompatible; nativo (Windows/Android) cria/vê/entra UDP+WebRTC",
+      statusSala: 'room.status/statusText: waiting-players|waiting-transfer|transferring|transfer-complete|ready|synced|playing; transfer-complete limpa o aguardando, {t:"status",status:"synced"|"playing"} fecha',
+      umaSalaPorCliente: 'create/join com sala ativa (conexão ou mesmo clientId): error already-in-room; libera ao sair/desconectar/expirar',
+      delay: 'host define delayMode auto|manual + delay 1..8 (auto: média de 1 min fixada pelo cliente); update/delay-update só do host',
       nota: 'websocket só sinalização/salas; inputs vão P2P por sala (UDP puro nativo ou WebRTC; fallback relay declarado se o P2P falhar); nenhuma ROM/BIOS passa por aqui'
     }));
   });
