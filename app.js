@@ -81,21 +81,6 @@ function diagLog(text) {
 }
 /* Etapa atual do boot/abertura: o watchdog nomeia onde parou. */
 const bootStage = { stage: 'boot', since: performance.now(), travadoAnnounced: '' };
-/* Status do netplay espelhado no console c/ prefixo copiável
-   [netplay] (pedido do Abner: copiar do console e mandar).
-   Dedupe consecutivo; progresso de sync só em degraus de 10%. */
-let lastNetplayConsoleLine = '';
-function netplayConsole(stateName, text) {
-  let line = '[netplay] ' + stateName + ': ' + text;
-  const m = /\((\d+)%\)/.exec(text);
-  if (stateName === 'handshake' && m) {
-    line = line.replace(/\(\d+%\)/, '(' + Math.floor(+m[1] / 10) * 10 + '%)');
-  }
-  if (line === lastNetplayConsoleLine) return;
-  lastNetplayConsoleLine = line;
-  try { console.log(line); } catch (e) { /* ok */ }
-  diagLog(line);
-}
 function setStage(stage) {
   if (bootStage.stage !== stage) diagLog('etapa: ' + stage);
   bootStage.stage = stage;
@@ -499,12 +484,11 @@ const PACING = window.Pacing || (() => {
     formatHz: (hz, d) => valid(hz) ? hz.toFixed(d == null ? 2 : d).replace('.', ',') : '—',
     createPacer: (opts) => {
       let rate = valid(opts && opts.rateHz) ? opts.rateHz : 60;
-      let deadline = null, frames = 0, dropped = 0, preserve = false;
+      let deadline = null, frames = 0, dropped = 0;
       const period = () => 1000 / rate;
       return {
         rateHz: () => rate, periodMs: period,
         totalFrames: () => frames, totalDropped: () => dropped,
-        setPreserveDebt: (on) => { preserve = !!on; },
         setRate: (hz) => { if (valid(hz)) rate = hz; return rate; },
         reset: (clear) => { deadline = null; if (clear) { frames = 0; dropped = 0; } },
         nextInMs: (now) => deadline === null ? 0 : Math.max(0, deadline - now),
@@ -513,10 +497,6 @@ const PACING = window.Pacing || (() => {
           if (deadline === null) { deadline = now + p; frames++; return { frames: 1, droppedNow: 0, nextInMs: p }; }
           if (now < deadline) return { frames: 0, droppedNow: 0, nextInMs: deadline - now };
           const due = Math.floor((now - deadline) / p) + 1;
-          if (due > 3 && preserve) {
-            frames += 3; deadline += 3 * p;
-            return { frames: 3, droppedNow: 0, nextInMs: 0 };
-          }
           if (due > 3) {
             dropped += due - 3; frames += 3; deadline = now + p;
             return { frames: 3, droppedNow: due - 3, nextInMs: p };
@@ -2793,7 +2773,6 @@ const netplayUi = {
       ['connecting', 'waiting', 'transferring', 'handshake', 'playing'];
     const wasActive = activeStates.includes(this.state);
     this.state = stateName;
-    netplayConsole(stateName, text);
     els.netplayStatus.textContent = text;
     /* Erro de netplay é aviso crítico: fica visível mesmo com o
        overlay oculto no F8 (banner), não só na barra de status. */
@@ -2892,19 +2871,9 @@ const netplayUi = {
       (stats.desyncFrame >= 0 ? ' · DESYNC no quadro ' + stats.desyncFrame : '');
     /* DESYNC é crítico e o painel pode estar fechado/overlay
        oculto: anuncia 1x por quadro de desync no banner/status. */
-    const nowStats = performance.now();
-    if (!this._statsConsoleAt || nowStats - this._statsConsoleAt >= 5000) {
-      this._statsConsoleAt = nowStats;
-      netplayConsole('stats', 'quadros ' + stats.frames +
-        ' stalls ' + stats.stalls + ' delay ' + stats.delay + 'F' +
-        ' rtt ' + stats.rttMs + 'ms jitter ' + stats.jitterMs + 'ms' +
-        ' desync ' + stats.desyncFrame + ' jogador ' +
-        (stats.player + 1) + '/' + (stats.playerCount || 2));
-    }
     if (stats.desyncFrame >= 0 &&
         this._desyncAnnounced !== stats.desyncFrame) {
       this._desyncAnnounced = stats.desyncFrame;
-      netplayConsole('desync', 'DESYNC no quadro ' + stats.desyncFrame);
       setStatus('DESYNC no quadro ' + stats.desyncFrame +
         ' — estados divergiram (ROM/versão diferente?)', true);
     }
@@ -3147,7 +3116,7 @@ const netplayUi = {
     if (this.browser) this.browser.close();
     this.browser = new window.Netplay.RoomBrowser({
       onRooms: (rooms) => { this.rooms = rooms; this.renderRooms(); },
-      onStatus: (st, text) => { netplayConsole('salas/' + st, text); els.roomsStatus.textContent = text; }
+      onStatus: (st, text) => { els.roomsStatus.textContent = text; }
     });
     els.roomsStatus.textContent = 'conectando no servidor de salas…';
     this.browser.connect(url);
@@ -4963,7 +4932,6 @@ function mainLoop(now) {
     const coreHz = typeof singleHost.core.targetFps === 'function'
       ? singleHost.core.targetFps() : 0;
     state.targetHz = PACING.rateFor(state.system, coreHz);
-    if (singlePacer.setPreserveDebt) singlePacer.setPreserveDebt(netplayActive());
     singlePacer.setRate(state.targetHz, now);
     const adv = singlePacer.advance(now);
     state.droppedFrames = singlePacer.totalDropped();
@@ -5153,28 +5121,14 @@ function togglePause() {
    Ao voltar, ressincroniza o deadline nos dois caminhos em vez
    de descartar/contar o tempo escondido como atraso. */
 document.addEventListener('visibilitychange', () => {
-  const st = netplayUi.stats;
-  netplayConsole('foco', 'visibility=' + document.visibilityState +
-    ' quadros ' + (st ? st.frames : '-') + ' stalls ' +
-    (st ? st.stalls : '-') + ' delay ' + (st ? st.delay + 'F' : '-'));
   if (document.visibilityState !== 'visible') {
     flushNdsSaveNow('aba escondida');
     return;
   }
-  /* Netplay: NÃO resetar pacing ao voltar — reset descartava a
-     dívida do timer estrangulado sem foco e a sessão ficava
-     lenta/stall/resync em loop. preserveDebt recupera em lotes. */
-  if (!netplayActive()) {
-    singlePacer.reset(false);
-    if (state.threadMode === 'worker') workerHost.resetPacing();
-  }
+  singlePacer.reset(false);
   state.fpsWindowAt = 0;
   state.lastRafAt = 0;
-});
-window.addEventListener('focus', () => {
-  const st = netplayUi.stats;
-  netplayConsole('foco', 'window focus quadros ' +
-    (st ? st.frames : '-') + ' stalls ' + (st ? st.stalls : '-'));
+  if (state.threadMode === 'worker') workerHost.resetPacing();
 });
 
 window.addEventListener('pagehide', () => {
@@ -5374,10 +5328,6 @@ function wireUi() {
     if (bit !== undefined) inputState.kb &= ~(1 << bit);
   });
   window.addEventListener('blur', () => {
-    const st = netplayUi.stats;
-    netplayConsole('foco', 'window blur quadros ' +
-      (st ? st.frames : '-') + ' stalls ' + (st ? st.stalls : '-') +
-      ' (timer/rAF pode estrangular sem foco; dívida preservada)');
     inputState.kb = 0; inputState.touch = 0; releaseStylus();
   });
   window.addEventListener('gamepadconnected', (e) =>

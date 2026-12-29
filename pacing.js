@@ -101,7 +101,6 @@
     var nextDeadlineMs = null; // horário-alvo do próximo quadro
     var totalFrames = 0;       // quadros liberados p/ emular
     var totalDropped = 0;      // dívida descartada além do catch-up
-    var preserveDebt = !!opts.preserveDebt; // netplay: nunca descartar
 
     function periodMs() { return 1000 / rateHz; }
 
@@ -111,8 +110,6 @@
       maxCatchUp: function () { return maxCatchUp; },
       totalFrames: function () { return totalFrames; },
       totalDropped: function () { return totalDropped; },
-      preserveDebt: function () { return preserveDebt; },
-      setPreserveDebt: function (on) { preserveDebt = !!on; return preserveDebt; },
 
       /* Troca de taxa (abrir jogo, NTSC<->PAL no meio, placa):
          preserva a fração do período que faltava, p/ não dar
@@ -164,15 +161,7 @@
         var due = Math.floor((nowMs - nextDeadlineMs) / period) + 1;
         var droppedNow = 0;
         var frames = due;
-        if (due > maxCatchUp && preserveDebt) {
-          /* Netplay/lockstep: descartar dívida faz a aba lenta
-             (timer estrangulado sem foco) ficar lenta p/ sempre e
-             o peer só acumular stalls. Preserva o restante: roda
-             maxCatchUp agora e o chamador agenda já o próximo lote
-             (nextInMs=0), recuperando 60 fps sem pular quadro. */
-          frames = maxCatchUp;
-          nextDeadlineMs += frames * period;
-        } else if (due > maxCatchUp) {
+        if (due > maxCatchUp) {
           frames = maxCatchUp;
           droppedNow = due - maxCatchUp;
           totalDropped += droppedNow;

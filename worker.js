@@ -142,13 +142,12 @@ var PacingLib = (typeof Pacing !== 'undefined') ? Pacing : (function () {
     },
     createPacer: function (opts) {
       var rate = valid(opts && opts.rateHz) ? opts.rateHz : 60;
-      var deadline = null, frames = 0, dropped = 0, preserve = false;
+      var deadline = null, frames = 0, dropped = 0;
       function period() { return 1000 / rate; }
       return {
         rateHz: function () { return rate; },
         totalFrames: function () { return frames; },
         totalDropped: function () { return dropped; },
-        setPreserveDebt: function (on) { preserve = !!on; },
         setRate: function (hz) { if (valid(hz)) rate = hz; return rate; },
         reset: function (clear) {
           deadline = null;
@@ -167,10 +166,6 @@ var PacingLib = (typeof Pacing !== 'undefined') ? Pacing : (function () {
             return { frames: 0, droppedNow: 0, nextInMs: deadline - now };
           }
           var due = Math.floor((now - deadline) / p) + 1;
-          if (due > 3 && preserve) {
-            frames += 3; deadline += 3 * p;
-            return { frames: 3, droppedNow: 0, nextInMs: 0 };
-          }
           if (due > 3) {
             dropped += due - 3; frames += 3; deadline = now + p;
             return { frames: 3, droppedNow: due - 3, nextInMs: p };
@@ -1072,7 +1067,6 @@ function step() {
   }
   var now = performance.now();
   var fps = PacingLib.rateFor(system, core.targetFps());
-  if (pacer.setPreserveDebt) pacer.setPreserveDebt(npPlaying);
   pacer.setRate(fps, now); // NTSC<->PAL/placa no meio, sem salto
   var adv = pacer.advance(now);
 
