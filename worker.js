@@ -178,6 +178,70 @@ var PacingLib = (typeof Pacing !== 'undefined') ? Pacing : (function () {
   };
 })();
 var pacer = PacingLib.createPacer({ rateHz: 60.0988 });
+
+/* Segundo plano (minimizar/fora de foco): o setTimeout deste worker
+   é estrangulado pelo navegador com a aba escondida (clamp de 1 s,
+   depois 1/min), então a emulação "parava" mesmo com o worker vivo
+   e o rAF da main parado só na apresentação. Quem agenda o próximo
+   quadro passa a ser um worker auxiliar bloqueado em Atomics.wait
+   (espera do SO, sem timer p/ estrangular): ele dorme até o
+   deadline do pacer e avisa por postMessage, que não é timer e
+   não é estrangulado. Este worker nunca bloqueia: mensagens
+   (pause, np-in do netplay, sync) entram entre quadros como antes,
+   e o pacer/deadline/catch-up são exatamente os mesmos — nada de
+   preservar dívida nem mudar pacing. Sem worker aninhado/SAB
+   (Safari antigo), cai p/ setTimeout declarado no log: em segundo
+   plano esse navegador pode estrangular. */
+var TICKER_SRC =
+  'var sab=new SharedArrayBuffer(4);var view=new Int32Array(sab);' +
+  'onmessage=function(e){var ms=e.data.ms|0;' +
+  'if(ms>0)Atomics.wait(view,0,0,ms);' +
+  'postMessage({gen:e.data.gen});};';
+var ticker = null, tickerTried = false, schedGen = 0;
+function ensureTicker() {
+  if (tickerTried) return ticker;
+  tickerTried = true;
+  try {
+    if (typeof Worker === 'undefined' ||
+        typeof SharedArrayBuffer === 'undefined' ||
+        typeof Blob === 'undefined' || !URL.createObjectURL) {
+      throw new Error('sem worker aninhado/SAB');
+    }
+    var url = URL.createObjectURL(
+      new Blob([TICKER_SRC], { type: 'text/javascript' }));
+    ticker = new Worker(url);
+    ticker.onmessage = function (e) {
+      if (e.data && e.data.gen === schedGen) step();
+    };
+    ticker.onerror = function () {
+      ticker = null;
+      post('log', { text: 'segundo plano: ticker caiu, ' +
+        'agendamento voltou p/ setTimeout (pode estrangular ' +
+        'minimizado)' });
+      if (running) scheduleStep(0);
+    };
+    post('log', { text: 'segundo plano: ticker Atomics ativo — ' +
+      'emulação continua minimizado/fora de foco, apresentação ' +
+      'pausa e volta no quadro mais novo' });
+  } catch (err) {
+    ticker = null;
+    post('log', { text: 'segundo plano: sem ticker (' +
+      (err && err.message ? err.message : err) +
+      '), agendamento por setTimeout pode estrangular minimizado' });
+  }
+  return ticker;
+}
+function scheduleStep(ms) {
+  var gen = ++schedGen;
+  var delay = Math.max(0, Math.min(1000, Math.floor(ms || 0)));
+  if (ensureTicker()) {
+    ticker.postMessage({ gen: gen, ms: delay });
+  } else {
+    timer = setTimeout(function () {
+      if (gen === schedGen) step();
+    }, delay);
+  }
+}
 var emulatedTotal = 0; // quadros emulados desde a abertura (header [11])
 var audioWrite = 0;       // quadros de áudio escritos desde o início (monotônico)
 /* Netplay P2P: a sessão (salas/sinalização/WebRTC) mora na thread
@@ -1023,7 +1087,7 @@ function makeDemoCore() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Laço de quadros: setTimeout até o próximo deadline do pacer        */
+/* Laço de quadros: ticker Atomics até o próximo deadline do pacer  */
 /* (mensagens entram entre quadros; Atomics.wait bloquearia o laço    */
 /* de eventos do worker). A taxa é a do sistema emulado               */
 /* (emu_target_fps: NTSC/PAL/placa), nunca a do display — a thread    */
@@ -1062,7 +1126,7 @@ function step() {
   if (!running || !core) return;
   if (paused) {
     // Pausado não acumula dívida: retomar ressincroniza (pause msg).
-    timer = setTimeout(step, 50);
+    scheduleStep(50);
     return;
   }
   var now = performance.now();
@@ -1138,7 +1202,7 @@ function step() {
     return;
   }
   // Dorme só até o próximo deadline (trabalho do quadro descontado).
-  timer = setTimeout(step, pacer.nextInMs(performance.now()));
+  scheduleStep(pacer.nextInMs(performance.now()));
 }
 
 function startLoop() {
@@ -1150,6 +1214,7 @@ function startLoop() {
 }
 function stopLoop() {
   running = false;
+  schedGen++; // invalida tick pendente
   clearTimeout(timer);
   if (header) Atomics.store(header, 6, 0);
 }

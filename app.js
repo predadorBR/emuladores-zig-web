@@ -5117,12 +5117,31 @@ function togglePause() {
   if (state.threadMode === 'worker') workerHost.setPaused(state.paused);
   if (state.paused) flushNdsSaveNow('pausar');
 }
-/* Aba escondida: rAF para e o timer do worker é estrangulado.
-   Ao voltar, ressincroniza o deadline nos dois caminhos em vez
-   de descartar/contar o tempo escondido como atraso. */
+/* Aba escondida/minimizada: o rAF para (só apresentação), mas a
+   emulação no worker continua a 60 fps pelo ticker Atomics
+   (worker.js) — inclusive netplay lockstep, cujos inputs/hash
+   cruzam por postMessage/DataChannel, sem rAF. Áudio: o worklet
+   continua enquanto o AudioContext estiver rodando; se o
+   navegador suspender, fica declarado aqui no diag/console.
+   Caminho single-thread (sem worker/SAB) não tem como rodar
+   escondido: rAF é o laço dele, declarado. Ao voltar, a
+   apresentação pega o quadro mais novo do SAB. */
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') {
     flushNdsSaveNow('aba escondida');
+    const audioState = (audio && audio.ctx) ? audio.ctx.state : 'sem-audio';
+    diagLog('segundo plano: ' + (state.threadMode === 'worker'
+      ? 'emulação continua no worker (ticker Atomics), ' +
+        'apresentação pausada até voltar'
+      : 'single-thread sem worker — emulação pausa escondida ' +
+        '(declarado)') + '; áudio=' + audioState +
+      (audioState === 'running' ? ' (worklet continua)'
+        : ' (navegador suspendeu/sem áudio, declarado)'));
+    if (typeof netplayConsole === 'function') {
+      netplayConsole('foco', 'visibility=hidden emulação=' +
+        (state.threadMode === 'worker' ? 'continua-worker' : 'pausa-single') +
+        ' áudio=' + audioState);
+    }
     return;
   }
   singlePacer.reset(false);
