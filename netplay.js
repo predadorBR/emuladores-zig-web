@@ -1451,6 +1451,21 @@
     this.state = state;
     this.onStatus(state, text);
   };
+  /* LOG DE DESCONEXÃO (2026-12-29): motivo próprio e do peer no
+   * console c/ prefixo copiável [netplay] + status na tela.
+   * Só log/status — pacing/worker intocados. */
+  NetplaySession.prototype._disconnectContext = function () {
+    return 'sala=' + (this.room && this.room.id ? this.room.id : '-') +
+      ' eu=jogador ' + (this.player >= 0 ? this.player + 1 : '-') +
+      ' transporte=' + (this.transport || this.roomTransport || 'webrtc') +
+      ' fase=' + this.state;
+  };
+  NetplaySession.prototype._logDisconnect = function (text) {
+    var line = '[netplay] DESCONEXÃO ' + text + ' | ' +
+      this._disconnectContext();
+    try { console.log(line); } catch (e) { /* ok */ }
+    return line;
+  };
   NetplaySession.prototype.currentDelay = function () {
     return this.delayMode === 'manual' ? clampDelay(this.manualDelay)
       : this.controller.current;
@@ -1752,23 +1767,29 @@
     };
     ws.onmessage = function (ev) { self._onSignaling(ev.data); };
     ws.onerror = function () {
+      self._logDisconnect('erro no websocket de sinalização (' + url + ')');
       if (self.state !== 'error' && self.state !== 'playing') {
         self._status('error', netplayConnectionErrorText(url));
       }
     };
-    ws.onclose = function () {
+    ws.onclose = function (ev) {
+      var motivoWs = 'websocket de sinalização fechou codigo=' +
+        (ev && ev.code != null ? ev.code : '-') +
+        (ev && ev.reason ? ' "' + ev.reason + '"' : '') +
+        ' limpo=' + (ev && ev.wasClean ? 'sim' : 'não');
+      self._logDisconnect(motivoWs);
       self._stopTimers();
       if (self.state === 'playing' && self.transport === 'webrtc') {
         // Sinalização caiu mas o DataChannel segue: jogo continua
         // P2P; só a sala some da lista. Declarado, sem parar.
-        self._status('playing', 'servidor de salas caiu — jogo segue P2P direto com os outros jogadores');
+        self._status('playing', 'servidor de salas caiu (' + motivoWs + ') — jogo segue P2P direto com os outros jogadores');
         return;
       }
       if (['playing', 'handshake', 'waiting', 'transferring'].includes(self.state)) {
-        self._status('closed', 'conexão de netplay fechada — jogo segue local (sem sincronia)');
+        self._status('closed', 'conexão de netplay fechada (' + motivoWs + ') — jogo segue local (sem sincronia)');
         self._coreEnd();
       } else if (self.state === 'connecting') {
-        self._status('error', 'servidor recusou/fechou a conexão (endereço errado?)');
+        self._status('error', 'servidor recusou/fechou a conexão (' + motivoWs + '; endereço errado?)');
       }
     };
   };
@@ -1946,9 +1967,16 @@
         break;
       }
       case 'room-closed': {
+        var motivoSala = msg.reasonText || msg.reason || 'host saiu';
+        this._logDisconnect('sala fechada pelo servidor: ' + motivoSala +
+          (msg.player != null ? ' (jogador ' + (msg.player + 1) +
+            (msg.name ? ' "' + msg.name + '"' : '') + ')' : ''));
         if (this.state !== 'playing' && this.state !== 'error') {
-          this._status('closed', 'sala fechada (' + (msg.reason || 'host saiu') + ') — jogo segue local');
+          this._status('closed', 'sala fechada (' + motivoSala + ') — jogo segue local');
           this._coreEnd();
+        } else if (this.state === 'playing') {
+          this._status('playing', 'sala fechada no servidor (' + motivoSala +
+            ') — jogo segue P2P/local conforme a sessão');
         }
         break;
       }
@@ -2066,6 +2094,10 @@
   NetplaySession.prototype._onPeerLeft = function (msg) {
     this._handshakeGen++;
     var left = msg.player;
+    var motivoPeer = msg.reasonText || msg.reason || 'motivo não informado pelo servidor (servidor antigo?)';
+    this._logDisconnect('jogador ' + ((left | 0) + 1) +
+      (msg.name ? ' "' + msg.name + '"' : '') + ' desconectou: ' +
+      motivoPeer + (msg.phase ? ' (fase dele: ' + msg.phase + ')' : ''));
     if (msg.room) this.room = msg.room;
     var peer = this.peers.get(left);
     if (peer) {
@@ -2089,7 +2121,7 @@
       this._coreEnd();
       if (this.state !== 'error') {
         this._status('closed', 'jogador ' + ((left | 0) + 1) +
-          ' saiu — netplay encerrado, jogo segue local');
+          ' saiu (' + motivoPeer + ') — netplay encerrado, jogo segue local');
       }
       return;
     }
@@ -2114,7 +2146,7 @@
       this._status('waiting', 'jogador ' + ((left | 0) + 1) +
         (wasTransferring
           ? ' saiu durante a transferência do jogo temporário'
-          : ' saiu antes de começar') +
+          : ' saiu antes de começar') + ' (' + motivoPeer + ')' +
         ' — sala segue aberta (' + (this.peers.size + 1) + '/' +
         this.playerCount + ' jogadores), esperando outro entrar…');
     }
@@ -2179,6 +2211,8 @@
       pc.ondatachannel = function (ev) { self._wireChannel(peer, ev.channel); };
       pc.onconnectionstatechange = function () {
         if (pc.connectionState === 'failed') {
+          self._logDisconnect('P2P com jogador ' + (peer.player + 1) +
+            ' falhou (ICE failed — NAT restrito sem TURN?)');
           self._requestFallback('ICE falhou (NAT restrito sem servidor TURN)');
         } else if (pc.connectionState === 'disconnected' && self.state === 'playing') {
           self._status('playing', 'conexão P2P oscilando (disconnected) — lockstep segura nos stalls');
@@ -2246,6 +2280,8 @@
     };
     channel.onclose = function () {
       if (!self.peers.has(peer.player)) return; // saída já tratada
+      self._logDisconnect('canal P2P "' + channel.label + '" com jogador ' +
+        (peer.player + 1) + ' fechou');
       if (channel.label === 'game' && peer.player === 0 &&
           self._gameState === 'receiving') {
         self._failGame('canal de transferência fechou no meio do jogo ' +
@@ -2292,6 +2328,8 @@
       pc.ondatachannel = function (ev) { self._wireChannel(peer, ev.channel); };
       pc.onconnectionstatechange = function () {
         if (pc.connectionState === 'failed') {
+          self._logDisconnect('P2P com jogador ' + (peer.player + 1) +
+            ' falhou (ICE failed — NAT restrito sem TURN?)');
           self._requestFallback('ICE falhou (NAT restrito sem servidor TURN)');
         }
       };
@@ -3360,6 +3398,12 @@
   };
 
   NetplaySession.prototype.disconnect = function (silent) {
+    var motivoProprio = silent
+      ? 'desconexão interna (reconexão/limpeza)'
+      : 'desconectei pelo botão Desconectar (manual)';
+    if (this.ws || this.player >= 0 || this.isActive()) {
+      this._logDisconnect(motivoProprio);
+    }
     this._stopTimers();
     if (this.state === 'playing') {
       this._broadcastCtl({ t: 'ctl', kind: 'bye' });
@@ -3383,7 +3427,7 @@
       this.ws = null;
       ws.onclose = null; ws.onerror = null; ws.onmessage = null;
       try {
-        if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'leave' }));
+        if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'leave', reason: motivoProprio }));
       } catch (e) { /* ok */ }
       try { ws.close(); } catch (e) { /* ok */ }
     }
@@ -3405,7 +3449,7 @@
     this._gameReady = false;
     this._gameState = 'idle';
     this._receivedTemporary = false;
-    if (!silent) this._status('closed', 'netplay desconectado — jogo segue local');
+    if (!silent) this._status('closed', 'netplay desconectado (' + motivoProprio + ') — jogo segue local');
     else this.state = 'idle';
   };
 

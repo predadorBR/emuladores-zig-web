@@ -618,7 +618,54 @@ function attachNetplayRelay(server, opts) {
     }
   }
 
-  function closeConn(conn, code, reason) {
+
+  /* LOG DE DESCONEXÃO (2026-12-29, pedido do Abner): toda saída
+   * loga sala, jogador/slot, nome, cliente, transporte, fase e
+   * MOTIVO — e o motivo viaja no peer-left/room-closed p/ o log
+   * de cada jogador mostrar por que o outro caiu. */
+  function phaseOf(conn, room) {
+    if (!room) return 'sem-sala';
+    if (conn.syncState) return conn.syncState; // synced|playing
+    const tr = room.transfers.get(conn.player);
+    if (tr && tr.state !== 'complete' && tr.state !== 'cancelled') {
+      return 'transferencia:' + tr.state;
+    }
+    if (conn.player === 0) return room.peers.size > 1 ? 'host-com-guest' : 'aguardando-jogadores';
+    return conn.ready ? 'pronto-aguardando-sync' : (conn.gameState || 'aguardando');
+  }
+  function disconnectText(why, detail) {
+    const d = detail && typeof detail === 'object' ? detail : null;
+    const extra = d
+      ? (d.code != null ? ' codigo=' + d.code : '') +
+        (d.reason ? ' "' + String(d.reason).slice(0, 120) + '"' : '')
+      : (detail ? ' "' + String(detail).slice(0, 120) + '"' : '');
+    switch (why) {
+      case 'left': return 'saiu da sala (leave/botão Desconectar)' + extra;
+      case 'ws-close': return 'fechou o websocket (frame close do cliente)' + extra;
+      case 'socket-end': return 'fechou o TCP sem frame close (aba/processo fechado ou rede caiu)';
+      case 'socket-close': return 'socket fechou sem frame close (aba/processo fechado ou rede caiu)';
+      case 'socket-error': return 'erro de socket' + extra;
+      case 'server-close': return 'servidor fechou a conexão' + extra;
+      case 'expired': return 'sala expirada sem heartbeat (TTL)';
+      case 'host-left': return 'sala fechada porque o host saiu' + extra;
+      default: return String(why || 'close') + extra;
+    }
+  }
+  function logDisconnect(conn, room, why, detail) {
+    const text = disconnectText(why, detail);
+    log('netplay: DESCONEXÃO sala=' + (room ? room.id : '-') +
+      ' jogador=' + (conn.player >= 0 ? conn.player + 1 : '-') +
+      ' slot=' + (conn.player >= 0 ? conn.player : '-') +
+      ' nome="' + (conn.name || '-') + '"' +
+      ' cliente=' + (conn.client || conn.listClient || '-') +
+      ' transporte=' + (room ? room.transport + '/' + room.effectiveTransport : '-') +
+      ' fase=' + phaseOf(conn, room) +
+      ' motivo=' + (why || 'close') + ' (' + text + ')' +
+      ' jogadores-na-sala=' + (room ? room.peers.size : 0));
+    return text;
+  }
+
+  function closeConn(conn, code, reason, why) {
     if (conn.closed) return;
     conn.closed = true;
     try {
@@ -628,14 +675,17 @@ function attachNetplayRelay(server, opts) {
       conn.socket.write(encodeFrame(0x8, payload));
     } catch (e) { /* socket já morto */ }
     conn.socket.destroy();
-    leaveRoom(conn, 'close');
+    leaveRoom(conn, why || 'server-close', { code: code || 1000, reason: reason || '' });
     lobby.delete(conn);
   }
 
   /* Sair da sala. Host saiu (ou sala vazia): a sala fecha e some
      da lista — quem ficou recebe peer-left + room-closed. */
-  function leaveRoom(conn, why) {
+  function leaveRoom(conn, why, detail) {
     const room = conn.roomRef;
+    const reasonText = logDisconnect(conn, room, why, detail);
+    const wasName = conn.name || '';
+    const wasPhase = phaseOf(conn, room);
     if (!room) { releaseClient(conn); return; }
     conn.roomRef = null;
     releaseClient(conn);
@@ -658,17 +708,25 @@ function attachNetplayRelay(server, opts) {
       cancelTransfers(room, why || 'host-left');
       rooms.delete(room.id);
       for (const other of room.peers.values()) {
+        logDisconnect(other, room, 'host-left', reasonText);
         other.roomRef = null;
         other.player = -1;
         other.ready = false; other.syncState = null;
         releaseClient(other);
-        sendJson(other, { t: 'peer-left', player: wasPlayer, room: publicRoom(room) });
-        sendJson(other, { t: 'room-closed', room: room.id, reason: why || 'host-left' });
+        sendJson(other, { t: 'peer-left', player: wasPlayer, name: wasName,
+          reason: why || 'host-left', reasonText, phase: wasPhase,
+          room: publicRoom(room) });
+        sendJson(other, { t: 'room-closed', room: room.id,
+          reason: why || 'host-left', player: wasPlayer, name: wasName,
+          reasonText: 'sala fechada: host (jogador ' + (wasPlayer + 1) +
+            ') ' + reasonText });
       }
       room.peers.clear(); room.transfers.clear();
       log('netplay: sala ' + room.id + ' fechada (' + (why || 'host-left') + ')');
     } else {
-      broadcastRoom(room, { t: 'peer-left', player: wasPlayer, room: publicRoom(room) });
+      broadcastRoom(room, { t: 'peer-left', player: wasPlayer, name: wasName,
+        reason: why || 'close', reasonText, phase: wasPhase,
+        room: publicRoom(room) });
       log('netplay: jogador ' + (wasPlayer + 1) + ' saiu da sala ' + room.id);
     }
     broadcastLobby();
@@ -789,7 +847,9 @@ function attachNetplayRelay(server, opts) {
       if (t - room.lastSeen > roomTtlMs) {
         cancelTransfers(room, 'expired');
         for (const conn of Array.from(room.peers.values())) {
-          sendJson(conn, { t: 'room-closed', room: room.id, reason: 'expired' });
+          logDisconnect(conn, room, 'expired');
+          sendJson(conn, { t: 'room-closed', room: room.id, reason: 'expired',
+            reasonText: disconnectText('expired') });
           conn.roomRef = null; conn.player = -1;
           conn.ready = false; conn.syncState = null;
           releaseClient(conn);
@@ -978,7 +1038,7 @@ function attachNetplayRelay(server, opts) {
             return;
           }
           case 'leave': {
-            leaveRoom(conn, 'left');
+            leaveRoom(conn, 'left', cleanText(msg.reason, 120) || undefined);
             sendJson(conn, { t: 'left' });
             return;
           }
@@ -1256,13 +1316,23 @@ function attachNetplayRelay(server, opts) {
         conn.lastSeen = Date.now();
         if (conn.roomRef) conn.roomRef.lastSeen = now();
         if (opcode === 0x9) sendRaw(conn, 0xa, payload);
-        else if (opcode === 0x8) closeConn(conn, 1000, '');
+        else if (opcode === 0x8) {
+        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+        const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
+        if (!conn.closed) {
+          conn.closed = true;
+          try { conn.socket.write(encodeFrame(0x8, payload)); } catch (e) { /* morto */ }
+          conn.socket.destroy();
+          leaveRoom(conn, 'ws-close', { code, reason });
+          lobby.delete(conn);
+        }
+      }
       },
       function onError(code, reason) { closeConn(conn, code, reason); }
     );
 
     socket.on('data', parser);
-    socket.on('error', function () { closeConn(conn, 1011, 'erro de socket'); });
+    socket.on('error', function (err) { closeConn(conn, 1011, 'erro de socket: ' + (err && err.message || err), 'socket-error'); });
     // Socket de upgrade HTTP é half-open: cliente que fecha o
     // TCP sem frame close (desktop/Android ao desconectar,
     // processo morto) emite 'end', não 'close' — sem isto o
@@ -1271,14 +1341,14 @@ function attachNetplayRelay(server, opts) {
     socket.on('end', function () {
       clearInterval(idleTimer);
       conns.delete(conn); lobby.delete(conn);
-      if (!conn.closed) { conn.closed = true; leaveRoom(conn, 'close'); }
+      if (!conn.closed) { conn.closed = true; leaveRoom(conn, 'socket-end'); }
       try { socket.destroy(); } catch (e) { /* já morto */ }
     });
     socket.on('close', function () {
       clearInterval(idleTimer);
       conns.delete(conn);
       lobby.delete(conn);
-      if (!conn.closed) { conn.closed = true; leaveRoom(conn, 'close'); }
+      if (!conn.closed) { conn.closed = true; leaveRoom(conn, 'socket-close'); }
     });
     if (head && head.length) parser(head);
   });
